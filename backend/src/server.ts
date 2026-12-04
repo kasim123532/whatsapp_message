@@ -5,6 +5,7 @@ import http from "http";
 import { WebSocketServer, WebSocket } from "ws";
 import { wsManager, whatsappEvents } from "./whatsapp.js";
 import { campaignScheduler } from "./services/scheduler.js";
+import { startUnlinkNotifier } from "./lib/unlinkNotify.js";
 import { logTimeZoneBanner } from "./lib/time.js";
 import { setCampaignBroadcaster } from "./lib/campaignEvents.js";
 import accountsRouter from "./routes/accounts.js";
@@ -30,7 +31,7 @@ warnIfOpen();
  */
 function isBenignBrowserCrash(err: unknown): boolean {
   const msg = err instanceof Error ? `${err.name}: ${err.message}\n${err.stack ?? ""}` : String(err);
-  return /detached Frame|Execution context was destroyed|Target closed|Session closed|Protocol error|Navigation failed|net::ERR_|Timed out|Connection closed/i.test(
+  return /detached Frame|Execution context was destroyed|Target closed|Session closed|Protocol error|Navigation failed|net::ERR_|Timed out|Connection closed|auth timeout|(EBUSY|ENOTEMPTY)[^\n]*session-/i.test(
     msg
   );
 }
@@ -89,8 +90,33 @@ const wss = new WebSocketServer({
 });
 const clients = new Set<WebSocket>();
 
+// Keepalive. Cloudflare (and other proxies) drop a WebSocket that carries no
+// traffic for ~100s, which silently loses the CONNECTED broadcast while the
+// user is still scanning a QR. Browsers answer ping frames automatically, so a
+// ping every 30s keeps the socket open; a client that missed the previous ping
+// is dead (sleeping laptop, dropped network) and gets terminated.
+const WS_PING_INTERVAL_MS = 30_000;
+const alive = new WeakMap<WebSocket, boolean>();
+const pingTimer = setInterval(() => {
+  for (const ws of clients) {
+    if (alive.get(ws) === false) {
+      ws.terminate();
+      continue;
+    }
+    alive.set(ws, false);
+    try {
+      ws.ping();
+    } catch {
+      ws.terminate();
+    }
+  }
+}, WS_PING_INTERVAL_MS);
+wss.on("close", () => clearInterval(pingTimer));
+
 wss.on("connection", (ws) => {
   clients.add(ws);
+  alive.set(ws, true);
+  ws.on("pong", () => alive.set(ws, true));
   console.log(`[WS] Client connected. Total: ${clients.size}`);
 
   // Send initial statuses or QRs immediately
@@ -120,6 +146,10 @@ whatsappEvents.on("qr", (payload) => {
   broadcast({ type: "qr", ...payload });
 });
 
+whatsappEvents.on("linking", (payload) => {
+  broadcast({ type: "linking", ...payload });
+});
+
 whatsappEvents.on("qr_expired", (payload) => {
   broadcast({ type: "qr_expired", ...payload });
 });
@@ -135,6 +165,8 @@ whatsappEvents.on("removed", (payload) => {
 // Start the WhatsApp manager & Scheduler
 const startServices = async () => {
   try {
+    startUnlinkNotifier();
+
     // 1. Initialize WhatsApp Web Manager (auto-connect accounts)
     await wsManager.init();
 

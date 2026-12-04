@@ -4,7 +4,9 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     ports:
-      - "5000:5000"
+      # Loopback only: browsers reach the API through nginx (frontend /api, /ws)
+      # or the tunnel. Publishing 5000 on all interfaces bypassed nginx entirely.
+      - "127.0.0.1:5000:5000"
     volumes:
       - backend-sessions:/app/sessions
       - backend-data:/app/data
@@ -16,10 +18,14 @@ services:
       # it the container runs on UTC and every send window is silently shifted.
       - TZ=${TZ:-Asia/Almaty}
       # Dashboard password (set in .env, never committed).
-      - APP_PASSWORD=${APP_PASSWORD:?set APP_PASSWORD in .env}
+      - APP_PASSWORD=${APP_PASSWORD:-}
       # Google Sheets message log (optional): Apps Script web app URL + shared secret.
       - SHEETS_WEBHOOK_URL=${SHEETS_WEBHOOK_URL:-}
       - SHEETS_WEBHOOK_TOKEN=${SHEETS_WEBHOOK_TOKEN:-}
+      # WhatsApp alert when a number gets unlinked (optional): recipient, and the
+      # sending profile (full number or its last digits).
+      - UNLINK_NOTIFY_TO=${UNLINK_NOTIFY_TO:-}
+      - UNLINK_NOTIFY_FROM=${UNLINK_NOTIFY_FROM:-}
     restart: always
     healthcheck:
       # node:20-slim has no curl/wget — use node's own fetch against /health.
@@ -50,13 +56,30 @@ services:
   #   docker compose --profile cloudflare up -d
   # Needs CF_TUNNEL_TOKEN in .env (Zero Trust -> Networks -> Tunnels), with the
   # tunnel's public hostname pointed at http://frontend:80.
+  #
+  # An empty token can't be rejected with ${CF_TUNNEL_TOKEN:?} — compose
+  # interpolates every service, even ones in inactive profiles, so that would
+  # break plain `docker compose up` for everyone without a tunnel. This one-shot
+  # check fails loudly instead of letting cloudflared crash-loop on restart.
+  cloudflared-check:
+    image: busybox:1.37
+    profiles: ["cloudflare"]
+    environment:
+      - TUNNEL_TOKEN=${CF_TUNNEL_TOKEN:-}
+    command: ["sh", "-c", "test -n \"$$TUNNEL_TOKEN\" || { echo 'CF_TUNNEL_TOKEN is empty: set it in .env' >&2; exit 1; }"]
+    restart: "no"
+
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    # Pinned: an unattended `latest` pull can change tunnel behaviour under us.
+    # Bump deliberately (https://github.com/cloudflare/cloudflared/releases).
+    image: cloudflare/cloudflared:2026.10.7
     profiles: ["cloudflare"]
     command: tunnel --no-autoupdate run
     environment:
       - TUNNEL_TOKEN=${CF_TUNNEL_TOKEN:-}
     depends_on:
+      cloudflared-check:
+        condition: service_completed_successfully
       frontend:
         condition: service_healthy
     restart: always

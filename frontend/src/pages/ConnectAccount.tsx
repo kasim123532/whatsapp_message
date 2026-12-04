@@ -12,6 +12,7 @@ interface AccountStatus {
   qr: string | null;
   qrExpiresAt: number | null;
   running: boolean;
+  linking?: boolean;
 }
 
 function formatCountdown(msLeft: number) {
@@ -138,8 +139,11 @@ const ConnectAccount = () => {
                   {data?.qr ? (
                     <img src={data.qr} alt="WhatsApp QR Code" className="h-64 w-64 object-contain" />
                   ) : (
-                    <div className="h-64 w-64 flex items-center justify-center">
+                    <div className="h-64 w-64 flex flex-col items-center justify-center gap-3 p-4">
                       <Loader2 className="h-8 w-8 animate-spin text-primary" />
+                      {data?.linking && (
+                        <p className="text-sm text-gray-600">QR отсканирован — завершаем привязку...</p>
+                      )}
                     </div>
                   )}
                 </div>

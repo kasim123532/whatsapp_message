@@ -61,7 +61,47 @@ const LOGOUT_RETRY_BACKOFF_MS = [5000, 15000, 60000];
 
 /** Reasons that mean the phone unlinked/banned us — needs manual QR, not a tight reconnect loop. */
 function isPermanentDisconnectReason(reason: unknown): boolean {
-  return typeof reason === "string" && /logout|ban|conflict|multidevice|unlink|removed|401|403|405/i.test(reason);
+  return typeof reason === "string" && /logout|ban|conflict|multidevice|unlink|unpair|removed|401|403|405/i.test(reason);
+}
+
+/** Reasons that mean the stored session itself is dead and only a fresh QR helps. */
+function isSessionLostReason(reason: unknown): boolean {
+  return typeof reason === "string" && /logout|unpair|unlink|removed|отвязан/i.test(reason);
+}
+
+/** Time allowed between the scan and the first full sync; loading progress restarts it. */
+const LINKING_TIMEOUT_MS = Number(process.env.LINKING_TIMEOUT_MS) || 5 * 60 * 1000;
+
+/** How often a profile showing a QR is asked whether a phone has scanned it. */
+const SCAN_POLL_MS = 2000;
+
+/** lastError of a profile whose number moved to a newer profile. */
+const MOVED_ERROR = "Номер перепривязан к другому профилю";
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout;
+  return Promise.race([
+    p,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("timeout")), ms);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
+/** True once a phone has paired with this page, even if the first sync is still running. */
+async function isPaired(client: Client): Promise<boolean> {
+  const page = (client as any).pupPage;
+  if (!page) return false;
+  try {
+    return await withTimeout<boolean>(
+      page.evaluate(
+        `(() => { const m = window.require("WAWebUserPrefsMeUser"); return !!(m.getMaybeMePnUser() || m.getMaybeMeLidUser()); })()`
+      ),
+      5000
+    );
+  } catch {
+    return false; // page is reloading; the next poll decides
+  }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -110,6 +150,14 @@ class WhatsAppManager {
   private logoutRetries = new Map<string, number>();
   /** Pending LOGOUT retry timers per account (cleared on manual ops). */
   private logoutTimers = new Map<string, NodeJS.Timeout>();
+  /** Scanned, but not ready yet: the QR is used up and must not be shown again. */
+  private linking = new Set<string>();
+  /** Sessions WhatsApp has revoked; the folder is wiped before the next QR login. */
+  private deadSessions = new Set<string>();
+  /** Lost once, recovery in progress. Reported only if the recovery fails too. */
+  private unlinkSuspects = new Map<string, string>();
+  /** Already resumed once after a pairing that never became ready. */
+  private pairingResumed = new Set<string>();
 
   async init() {
     // A CONNECTING row means the process died mid-handshake — there is no live
@@ -124,7 +172,12 @@ class WhatsAppManager {
     // hand them to the janitor rather than leaving them stuck on "ожидание QR"
     // forever.
     const adopted = await prisma.account.updateMany({
-      where: { isDraft: false, phone: null, status: { not: "CONNECTED" } },
+      where: {
+        isDraft: false,
+        phone: null,
+        status: { not: "CONNECTED" },
+        OR: [{ lastError: null }, { lastError: { not: MOVED_ERROR } }]
+      },
       data: { isDraft: true }
     });
     if (adopted.count > 0) {
@@ -159,7 +212,7 @@ class WhatsAppManager {
 
     console.log(`[WhatsApp] Auto-connecting ${resumable.length} accounts...`);
     for (const acc of resumable) {
-      this.connect(acc.id).catch((err) => {
+      this.connect(acc.id, "resume").catch((err) => {
         console.error(`[WhatsApp] Failed to auto-connect ${acc.id}:`, err);
       });
     }
@@ -184,6 +237,10 @@ class WhatsAppManager {
 
   isRunning(id: string): boolean {
     return this.clients.has(id);
+  }
+
+  isLinking(id: string): boolean {
+    return this.linking.has(id);
   }
 
   isConnecting(id: string): boolean {
@@ -282,7 +339,17 @@ class WhatsAppManager {
     return since.getTime() + QR_WINDOW_MS + PENDING_GRACE_MS;
   }
 
-  async connect(id: string): Promise<Client> {
+  /**
+   * "manual": an operator is waiting for a QR. "resume": the server reconnects a
+   * stored session by itself; nobody is there to scan, so a QR means it is dead.
+   */
+  async connect(id: string, mode: "manual" | "resume" = "manual"): Promise<Client> {
+    if (mode === "manual") {
+      // An automatic retry must not fire in the middle of an operator's login.
+      this.clearLogoutTimer(id);
+      this.logoutRetries.delete(id);
+      this.pairingResumed.delete(id);
+    }
     if (this.clients.has(id)) {
       console.log(`[WhatsApp] Client already exists for ${id}`);
       return this.clients.get(id)!;
@@ -308,6 +375,13 @@ class WhatsAppManager {
     console.log(`[WhatsApp] Connecting client for ${id}...`);
     this.pending.add(id);
     const gen = this.nextGen(id);
+    // A revoked session left on disk makes every scan end in another LOGOUT.
+    // Until now only deleting the profile from the list got rid of it.
+    if (mode === "manual" && (this.deadSessions.has(id) || isSessionLostReason(account.lastError))) {
+      console.log(`[WhatsApp] Wiping revoked session of ${id} before a new QR login.`);
+      this.removeSession(id);
+      this.deadSessions.delete(id);
+    }
     // The sessions volume survives container rebuilds but the browsers don't:
     // a Singleton lock left by the previous container would make Chromium
     // refuse to start. A live client for this id returns above, and any
@@ -376,51 +450,121 @@ class WhatsAppManager {
 
     this.clients.set(id, client);
 
+    // Scanned: pairing is running, the QR on screen is already used up.
+    let linking = false;
+    // true между «отсканировали» (authenticated) и «готов» (ready): идёт спаривание.
+    let authenticated = false;
+    let isReady = false;
+    let scanPoll: NodeJS.Timeout | null = null;
+
+    const stopScanPoll = () => {
+      if (scanPoll) clearInterval(scanPoll);
+      scanPoll = null;
+    };
+
+    // QR-таймер снят, поэтому ставим свой — если ready не придёт, не висим вечно.
+    const armReadyTimer = (ms: number) => {
+      this.clearDeadline(id);
+      const timer = setTimeout(async () => {
+        this.deadlines.delete(id);
+        if (gen !== this.currentGen(id) || isReady) return;
+        console.warn(`[WhatsApp] ${id} was scanned but never became ready`);
+        await this.fail(
+          id,
+          "Не удалось завершить привязку после сканирования — попробуйте ещё раз",
+          "DISCONNECTED",
+          gen
+        );
+        // The scan is saved on disk, so one clean restart usually finishes it.
+        if (gen !== this.currentGen(id) || this.pairingResumed.has(id)) return;
+        this.pairingResumed.add(id);
+        this.connect(id, "resume").catch((err) =>
+          console.error(`[WhatsApp] Resume after pairing failed for ${id}:`, err)
+        );
+      }, ms);
+      this.deadlines.set(id, timer);
+    };
+
+    const markLinking = () => {
+      if (linking || isReady || gen !== this.currentGen(id) || this.clients.get(id) !== client) return;
+      linking = true;
+      console.log(`[WhatsApp] QR scanned for ${id}, pairing...`);
+      this.linking.add(id);
+      this.qrs.delete(id);
+      armReadyTimer(LINKING_TIMEOUT_MS);
+      whatsappEvents.emit("linking", { id });
+    };
+
+    const startScanPoll = () => {
+      if (scanPoll) return;
+      let busy = false;
+      scanPoll = setInterval(async () => {
+        if (gen !== this.currentGen(id) || this.clients.get(id) !== client || linking || isReady) {
+          stopScanPoll();
+          return;
+        }
+        if (busy) return;
+        busy = true;
+        if (await isPaired(client)) markLinking();
+        busy = false;
+      }, SCAN_POLL_MS);
+    };
+
     client.on("qr", async (qrString) => {
-      if (gen !== this.currentGen(id)) return;
+      if (gen !== this.currentGen(id) || isReady) return;
+      if (mode === "resume") {
+        if (authenticated || (await isPaired(client))) return;
+        if (gen !== this.currentGen(id) || isReady) return;
+        await this.sessionLost(id, gen);
+        return;
+      }
+      if (linking) {
+        // A late QR of the scanned page is noise; a QR of a page that is no
+        // longer paired means the pairing fell through and needs a new scan.
+        if (authenticated || (await isPaired(client))) return;
+        if (gen !== this.currentGen(id) || isReady) return;
+        linking = false;
+        this.linking.delete(id);
+        this.armDeadline(id, gen);
+      }
       console.log(`[WhatsApp] QR code generated for ${id}`);
       try {
         const dataUrl = await qrcode.toDataURL(qrString);
-        if (gen !== this.currentGen(id)) return;
+        if (gen !== this.currentGen(id) || linking || isReady) return;
         const expiresAt = this.deadlineFor(id);
         this.qrs.set(id, { dataUrl, expiresAt });
         whatsappEvents.emit("qr", { id, qr: dataUrl, expiresAt });
+        startScanPoll();
       } catch (err) {
         console.error("[WhatsApp] Error generating QR Data URL:", err);
       }
     });
 
-    // true между «отсканировали» (authenticated) и «готов» (ready): идёт спаривание.
-    let authenticated = false;
-    let isReady = false;
-
     client.on("authenticated", () => {
-      if (gen !== this.currentGen(id)) return;
-      // Scanned — the browser is no longer idling on a QR screen.
+      if (gen !== this.currentGen(id) || isReady) return;
       console.log(`[WhatsApp] Authenticated ${id}`);
       authenticated = true;
-      this.clearDeadline(id);
+      // A resumed session was not scanned; only a new login shows "linking".
+      if (mode === "manual") markLinking();
       this.qrs.delete(id);
-      // Страховка: QR-таймер снят, поэтому ставим свой — если ready не придёт, не висим вечно.
-      const timer = setTimeout(() => {
-        this.deadlines.delete(id);
-        if (gen !== this.currentGen(id) || isReady) return;
-        console.warn(`[WhatsApp] ${id} authenticated but never became ready`);
-        this.fail(id, "Не удалось завершить привязку после сканирования — попробуйте ещё раз", "DISCONNECTED", gen).catch(
-          (err) => console.error(`[WhatsApp] ready-timeout cleanup failed for ${id}:`, err)
-        );
-      }, READY_AFTER_AUTH_MS);
-      this.deadlines.set(id, timer);
+      armReadyTimer(READY_AFTER_AUTH_MS);
     });
 
     client.on("loading_screen", (percent, message) => {
       if (gen !== this.currentGen(id)) return;
       console.log(`[WhatsApp] ${id} loading ${percent}% ${message}`);
+      // A big account over a slow proxy syncs for minutes; progress is not a hang.
+      if (linking && !authenticated && !isReady) armReadyTimer(LINKING_TIMEOUT_MS);
     });
 
     client.on("ready", async () => {
       if (gen !== this.currentGen(id)) return;
       isReady = true;
+      stopScanPoll();
+      this.linking.delete(id);
+      this.deadSessions.delete(id);
+      this.unlinkSuspects.delete(id);
+      this.pairingResumed.delete(id);
       console.log(`[WhatsApp] Client is ready for ${id}`);
       this.clearDeadline(id);
       this.qrs.delete(id);
@@ -433,6 +577,15 @@ class WhatsAppManager {
       const realPhone = whatsappInfo?.wid?.user || null;
 
       try {
+        // The same number scanned into a second profile would run two live
+        // sessions of one account (ban risk) and can't be saved anyway — phone
+        // is unique. Drop the newcomer instead of leaving a phone-less zombie.
+        if (realPhone && !(await this.takeOverPhone(id, realPhone))) {
+          await this.rejectDuplicate(id, realPhone);
+          return;
+        }
+        // The profile may have been stopped while the check was running.
+        if (gen !== this.currentGen(id)) return;
         await prisma.account.update({
           where: { id },
           data: {
@@ -444,8 +597,13 @@ class WhatsAppManager {
           }
         });
       } catch (err) {
-        // Most likely the discovered phone number already belongs to another account.
         console.error(`[WhatsApp] Could not save phone number for ${id}:`, err);
+        // Lost a race with another profile that just claimed the same number
+        // (unique violation): treat it exactly like the pre-check does.
+        if (realPhone && (err as { code?: string })?.code === "P2002") {
+          await this.rejectDuplicate(id, realPhone);
+          return;
+        }
         await prisma.account.updateMany({
           where: { id },
           data: {
@@ -473,7 +631,7 @@ class WhatsAppManager {
       // Во время спаривания страница WhatsApp Web перезагружается и может прислать
       // не-фатальный disconnected (например NAVIGATION). Сносить клиента тут нельзя —
       // сессия уже сохранена, а initWithRetry / ready-таймер сами доведут дело до конца.
-      if (authenticated && !isReady && !isPermanentDisconnectReason(reason)) {
+      if ((linking || authenticated) && !isReady && !isPermanentDisconnectReason(reason)) {
         console.warn(`[WhatsApp] Ignoring non-fatal disconnect during pairing for ${id}: ${reason}`);
         return;
       }
@@ -481,6 +639,8 @@ class WhatsAppManager {
       // LOGOUT included: it means the companion device was removed/banned and a
       // tight reconnect loop would just burn browsers, so retry 3x then park.
       const permanent = isPermanentDisconnectReason(reason);
+      stopScanPoll();
+      if (isSessionLostReason(reason)) this.deadSessions.add(id);
       try {
         await this.fail(
           id,
@@ -493,7 +653,9 @@ class WhatsAppManager {
         // never let a rejection escape into whatsapp-web.js internals.
         console.error(`[WhatsApp] disconnected handler failed for ${id}:`, err);
       }
-      if (permanent) {
+      // Recorded after fail(), so only a failed recovery counts as unlinked.
+      if (permanent && gen === this.currentGen(id)) {
+        this.suspectUnlink(id, String(reason));
         this.scheduleLogoutRetry(id, String(reason));
       }
     });
@@ -501,7 +663,7 @@ class WhatsAppManager {
     this.armDeadline(id, gen);
 
     try {
-      await this.initWithRetry(client, id, gen, () => authenticated);
+      await this.initWithRetry(client, id, gen, () => linking || authenticated);
     } catch (err) {
       if (gen !== this.currentGen(id)) {
         // Superseded by a newer connect/disconnect — the replacement owns the row now.
@@ -535,6 +697,8 @@ class WhatsAppManager {
     this.clearDeadline(id);
     this.clearLogoutTimer(id);
     this.logoutRetries.delete(id);
+    this.linking.delete(id);
+    this.unlinkSuspects.delete(id);
     this.qrs.delete(id);
     await this.destroyClient(id);
     await prisma.account.updateMany({
@@ -554,8 +718,11 @@ class WhatsAppManager {
     this.clearDeadline(id);
     this.clearLogoutTimer(id);
     this.logoutRetries.delete(id);
+    this.linking.delete(id);
+    this.unlinkSuspects.delete(id);
     this.qrs.delete(id);
 
+    const account = await prisma.account.findUnique({ where: { id } });
     const client = this.clients.get(id);
     if (client) {
       try {
@@ -568,6 +735,7 @@ class WhatsAppManager {
     }
 
     await this.destroyClient(id);
+    this.deadSessions.delete(id);
     this.removeSession(id);
 
     await prisma.account.updateMany({
@@ -575,6 +743,14 @@ class WhatsAppManager {
       data: { status: "DISCONNECTED", phone: null, lastError: null }
     });
     this.emitStatus(id, "DISCONNECTED");
+    if (account?.phone) {
+      whatsappEvents.emit("unlinked", {
+        id,
+        phone: account.phone,
+        name: account.name,
+        reason: "отвязан вручную из панели"
+      });
+    }
   }
 
   /**
@@ -590,6 +766,8 @@ class WhatsAppManager {
     this.clearDeadline(id);
     this.clearLogoutTimer(id);
     this.logoutRetries.delete(id);
+    this.linking.delete(id);
+    this.unlinkSuspects.delete(id);
     this.qrs.delete(id);
     await this.destroyClient(id);
 
@@ -610,6 +788,24 @@ class WhatsAppManager {
     // it first only makes the dashboard flicker.
     await this.disconnect(id, false);
     this.removeSession(id);
+  }
+
+  /**
+   * A scan landed on a number another profile already owns: unlink the device
+   * we just added, wipe the session and delete the row.
+   */
+  private async rejectDuplicate(id: string, phone: string): Promise<void> {
+    console.warn(`[WhatsApp] ${id} linked +${phone}, which already belongs to another profile — removing it.`);
+    try {
+      await this.logout(id);
+    } catch (err) {
+      console.error(`[WhatsApp] Could not tear down duplicate ${id}:`, err);
+    }
+    await prisma.account.deleteMany({ where: { id } });
+    whatsappEvents.emit("removed", {
+      id,
+      reason: `Номер +${phone} уже есть в другом профиле — дубликат удалён. Нажмите «Войти» на существующем профиле.`
+    });
   }
 
   /** Drops profiles nobody ever scanned. */
@@ -658,6 +854,7 @@ class WhatsAppManager {
       return;
     }
     this.clearDeadline(id);
+    this.linking.delete(id);
     this.qrs.delete(id);
     try {
       await this.destroyClient(id);
@@ -678,6 +875,98 @@ class WhatsAppManager {
     } catch (err) {
       console.error(`[WhatsApp] Could not emit failure status for ${id}:`, err);
     }
+    await this.confirmUnlink(id);
+  }
+
+  /** An automatic reconnect was asked for a QR: the phone is no longer linked. */
+  private async sessionLost(id: string, gen: number) {
+    console.log(`[WhatsApp] ${id} is unlinked (QR requested on resume), parked.`);
+    this.deadSessions.add(id);
+    this.clearLogoutTimer(id);
+    this.logoutRetries.delete(id);
+    this.suspectUnlink(id, "устройство отвязано в WhatsApp");
+    await this.fail(id, "Номер отвязан от WhatsApp — отсканируйте QR заново", "DISCONNECTED", gen);
+  }
+
+  private suspectUnlink(id: string, reason: string) {
+    if (!this.unlinkSuspects.has(id)) this.unlinkSuspects.set(id, reason);
+  }
+
+  private async confirmUnlink(id: string) {
+    const reason = this.unlinkSuspects.get(id);
+    if (reason === undefined) return;
+    this.unlinkSuspects.delete(id);
+    try {
+      const account = await prisma.account.findUnique({ where: { id } });
+      // A profile that never had a number has nothing to be unlinked from.
+      if (!account?.phone) return;
+      whatsappEvents.emit("unlinked", { id, phone: account.phone, name: account.name, reason });
+    } catch (err) {
+      console.error(`[WhatsApp] Could not report unlink of ${id}:`, err);
+    }
+  }
+
+  /**
+   * The scanned number may still belong to an older profile in the list. If that
+   * one is dead, move the number, its counters (the daily limit must survive a
+   * re-link) and its campaigns here. Returns false when the owner is alive.
+   */
+  private async takeOverPhone(id: string, phone: string): Promise<boolean> {
+    const old = await prisma.account.findUnique({ where: { phone } });
+    if (!old || old.id === id) return true;
+    if (await this.isLiveOwner(old.id, old.status)) return false;
+    console.log(`[WhatsApp] Moving number from dead profile ${old.id} to ${id}.`);
+    await this.disconnect(old.id, false);
+    this.removeSession(old.id);
+
+    const campaigns = await prisma.campaign.findMany({
+      where: { accountIds: { contains: old.id } }
+    });
+    const fresh = await prisma.account.findUniqueOrThrow({ where: { id } });
+    await prisma.$transaction([
+      prisma.account.update({
+        where: { id: old.id },
+        data: { phone: null, isDraft: false, lastError: MOVED_ERROR, todaySent: 0, totalSent: 0 }
+      }),
+      prisma.account.update({
+        where: { id },
+        data: {
+          phone,
+          todaySent: old.todaySent,
+          todaySentDay: old.todaySentDay,
+          totalSent: fresh.totalSent + old.totalSent,
+          nextAvailableAt: old.nextAvailableAt,
+          dailyLimit: fresh.dailyLimit || old.dailyLimit
+        }
+      }),
+      ...campaigns.map((c) => {
+        const ids = (JSON.parse(c.accountIds) as string[]).map((a) => (a === old.id ? id : a));
+        return prisma.campaign.update({
+          where: { id: c.id },
+          data: { accountIds: JSON.stringify([...new Set(ids)]) }
+        });
+      })
+    ]);
+    whatsappEvents.emit("status", { id: old.id, status: "DISCONNECTED", phone: null, error: MOVED_ERROR });
+    return true;
+  }
+
+  /** Whether the profile already holding a number really is linked right now. */
+  private async isLiveOwner(id: string, status: string): Promise<boolean> {
+    // A stored session still being resumed (e.g. at boot) counts as alive
+    // unless it has already been logged out or is asking for a scan.
+    if (status === "CONNECTING" && this.clients.has(id)) {
+      return !this.qrs.has(id) && !this.unlinkSuspects.has(id) && !this.deadSessions.has(id);
+    }
+    // Sessions reconnect all the time; one bad reading is not a dead profile.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const client = this.clients.get(id);
+      if (!client || this.deadSessions.has(id)) return false;
+      const state = await withTimeout<string | null>(client.getState(), 5000).catch(() => null);
+      if (state === "CONNECTED") return true;
+      if (attempt < 2) await sleep(4000);
+    }
+    return false;
   }
 
   /**
@@ -703,7 +992,7 @@ class WhatsAppManager {
       // Manual disconnect/logout/cancel/delete or a fresh ready() cancels this.
       if (this.clients.has(id) || this.pending.has(id)) return;
       console.log(`[WhatsApp] LOGOUT retry ${attempt}/${LOGOUT_MAX_RETRIES} for ${id}...`);
-      this.connect(id).catch((err) => {
+      this.connect(id, "resume").catch((err) => {
         console.error(`[WhatsApp] LOGOUT retry ${attempt} failed for ${id}:`, err);
       });
     }, delay);

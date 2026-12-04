@@ -352,7 +352,11 @@ const Accounts = () => {
       return (
         <Badge className="gap-1 whitespace-nowrap border-wa-amber/30 bg-wa-amber/15 text-wa-amber hover:bg-wa-amber/15">
           <QrCode className="h-3 w-3" />
-          {p.qr && left !== null ? `Сканируйте · ${formatCountdown(left)}` : "Запуск сессии"}
+          {p.linking
+            ? "Завершаем привязку"
+            : p.qr && left !== null
+            ? `Сканируйте · ${formatCountdown(left)}`
+            : "Запуск сессии"}
         </Badge>
       );
     }

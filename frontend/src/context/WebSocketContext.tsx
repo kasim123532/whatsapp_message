@@ -45,11 +45,20 @@ export const WebSocketProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                       qr: payload.qr,
                       qrExpiresAt: payload.expiresAt ?? null,
                       running: true,
+                      linking: false,
                       status: "CONNECTING"
                     }
                   : acc
               );
             });
+          } else if (payload.type === "linking") {
+            queryClient.setQueryData<WhatsAppProfile[]>(["accounts"], (old) =>
+              old?.map((acc) =>
+                acc.id === payload.id
+                  ? { ...acc, qr: null, qrExpiresAt: null, linking: true, running: true }
+                  : acc
+              )
+            );
           } else if (payload.type === "qr_expired") {
             queryClient.setQueryData<WhatsAppProfile[]>(["accounts"], (old) => {
               if (!old) return old;
@@ -60,7 +69,8 @@ export const WebSocketProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               );
             });
           } else if (payload.type === "removed") {
-            // A draft profile nobody scanned was discarded server-side.
+            // A draft profile nobody scanned (or a duplicate number) was discarded server-side.
+            if (payload.reason) toast.error(payload.reason);
             queryClient.setQueryData<WhatsAppProfile[]>(["accounts"], (old) =>
               old ? old.filter((acc) => acc.id !== payload.id) : old
             );
@@ -80,6 +90,11 @@ export const WebSocketProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 }
               }
 
+              // The number may have moved here from another profile.
+              if (payload.status === "CONNECTED") {
+                setTimeout(() => queryClient.invalidateQueries({ queryKey: ["accounts"] }), 0);
+              }
+
               const stillRunning =
                 payload.status === "CONNECTED" || payload.status === "CONNECTING";
 
@@ -91,6 +106,7 @@ export const WebSocketProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                       phone: payload.phone ?? acc.phone,
                       lastError: payload.error ?? null,
                       running: stillRunning,
+                      linking: false,
                       qr: stillRunning && payload.status === "CONNECTING" ? acc.qr : null,
                       qrExpiresAt:
                         stillRunning && payload.status === "CONNECTING"

@@ -142,6 +142,8 @@ export function QrDialog({ open, onOpenChange, profile }: QrDialogProps) {
           <DialogDescription>
             {connected
               ? "Профиль подключен."
+              : profile?.linking
+              ? "QR отсканирован, ждём WhatsApp."
               : "Отсканируйте QR-код в мобильном приложении WhatsApp."}
           </DialogDescription>
         </DialogHeader>
@@ -195,11 +197,13 @@ export function QrDialog({ open, onOpenChange, profile }: QrDialogProps) {
           ) : (
             <div className="h-64 w-64 border-2 border-dashed border-muted-foreground/30 rounded-lg flex flex-col items-center justify-center text-muted-foreground text-sm p-4 text-center">
               <Loader2 className="h-8 w-8 animate-spin text-primary mb-2" />
-              Запускаем сессию и генерируем QR-код...
+              {profile?.linking
+                ? "QR отсканирован — завершаем привязку. Не закрывайте WhatsApp на телефоне, это может занять пару минут."
+                : "Запускаем сессию и генерируем QR-код..."}
             </div>
           )}
 
-          {!connected && (
+          {!connected && !profile?.linking && (
             <>
               <div className="mt-4 space-y-2 text-xs text-muted-foreground">
                 <p>1. Откройте WhatsApp на телефоне.</p>

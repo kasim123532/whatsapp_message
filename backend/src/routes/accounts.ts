@@ -30,6 +30,7 @@ function withLiveState(account: Account) {
     qr: wsManager.getQr(account.id) || null,
     qrExpiresAt: wsManager.getQrExpiresAt(account.id) || null,
     running: wsManager.isRunning(account.id),
+    linking: wsManager.isLinking(account.id),
     // When this profile self-destructs for never having been scanned; null once
     // a phone is linked to it.
     pendingExpiresAt: wsManager.pendingDeadline(account)
@@ -45,7 +46,8 @@ function statusPayload(account: Account) {
     status: account.status,
     qr: wsManager.getQr(account.id) || null,
     qrExpiresAt: wsManager.getQrExpiresAt(account.id) || null,
-    running: wsManager.isRunning(account.id)
+    running: wsManager.isRunning(account.id),
+    linking: wsManager.isLinking(account.id)
   };
 }
 

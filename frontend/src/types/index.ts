@@ -17,6 +17,8 @@ export interface WhatsAppProfile {
   pendingExpiresAt?: number | null;
   /** True while a headless browser is alive for this profile. */
   running?: boolean;
+  /** QR scanned, pairing is still finishing. */
+  linking?: boolean;
   /** Profiles created by the QR page, discarded again if never scanned. */
   isDraft?: boolean;
   lastError?: string | null;
