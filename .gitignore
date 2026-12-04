@@ -32,3 +32,5 @@ backend/data
 .env.*
 !.env.example
 
+# Mailing drafts and customer phone lists (personal data)
+mailings/
