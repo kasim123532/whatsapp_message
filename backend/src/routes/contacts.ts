@@ -69,6 +69,22 @@ async function getLiveClient() {
   return null;
 }
 
+/** All connected accounts that have a live browser client right now. */
+async function getLiveClients() {
+  const accounts = await prisma.account.findMany({ where: { status: "CONNECTED" }, select: { id: true } });
+  const clients = [];
+  for (const acc of accounts) {
+    const client = wsManager.getClient(acc.id);
+    if (client) clients.push(client);
+  }
+  return clients;
+}
+
+/** Batch WhatsApp check: ids per request, in-flight checks per account, total cap. */
+const MAX_CHECK_BATCH = 100;
+const CHECK_PER_CLIENT = 2;
+const CHECK_MAX_PARALLEL = 8;
+
 // GET all groups, subgroups, and contacts
 router.get("/groups", async (req, res) => {
   try {
@@ -362,6 +378,80 @@ router.post("/contacts/:id/check-whatsapp", async (req, res) => {
     res.json({ whatsappStatus: status });
   } catch (err: any) {
     console.error(`[contacts] check-whatsapp failed:`, err?.message ?? err);
+    res.status(500).json({ error: "WhatsApp verification failed, try again" });
+  }
+});
+
+// POST check WhatsApp presence of many contacts at once.
+// Body: { ids: string[] } (up to MAX_CHECK_BATCH). Checks run in parallel,
+// spread round-robin over every connected account, and results are saved
+// with one updateMany per status instead of one write per contact.
+// Response: { results: [{ id, whatsappStatus } | { id, error }] }
+router.post("/contacts/check-whatsapp-batch", async (req, res) => {
+  const raw = req.body?.ids;
+  if (!Array.isArray(raw)) {
+    return res.status(400).json({ error: "ids must be an array" });
+  }
+  const ids = [...new Set(raw.filter((v: unknown): v is string => typeof v === "string"))];
+  if (ids.length === 0) return res.json({ results: [] });
+  if (ids.length > MAX_CHECK_BATCH) {
+    return res.status(400).json({ error: `Too many ids (max ${MAX_CHECK_BATCH})` });
+  }
+  try {
+    const clients = await getLiveClients();
+    if (clients.length === 0) {
+      return res.status(400).json({ error: "No connected WhatsApp accounts found to perform verification" });
+    }
+
+    const contacts = await prisma.contact.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, phone: true }
+    });
+    const phoneById = new Map(contacts.map((c) => [c.id, c.phone.replace(/\D/g, "")]));
+
+    const results = new Map<string, { id: string; whatsappStatus?: string; error?: string }>();
+    let next = 0;
+    const workers = Math.min(clients.length * CHECK_PER_CLIENT, CHECK_MAX_PARALLEL, ids.length);
+    await Promise.all(
+      Array.from({ length: workers }, async (_, w) => {
+        const client = clients[w % clients.length];
+        while (next < ids.length) {
+          const id = ids[next++];
+          const phone = phoneById.get(id);
+          if (phone === undefined) {
+            results.set(id, { id, error: "Contact not found" });
+            continue;
+          }
+          if (!phone) {
+            results.set(id, { id, error: "Contact has no valid phone number" });
+            continue;
+          }
+          try {
+            const registered = await withTimeout(
+              client.isRegisteredUser(`${phone}@c.us`),
+              CHECK_TIMEOUT_MS,
+              "WhatsApp verification timed out"
+            );
+            results.set(id, { id, whatsappStatus: registered ? "exists" : "not_found" });
+          } catch (e: any) {
+            console.warn(`[contacts] batch check failed for ${phone}:`, e?.message ?? e);
+            results.set(id, { id, error: "WhatsApp verification failed" });
+          }
+        }
+      })
+    );
+
+    const list = ids.map((id) => results.get(id)!);
+    for (const status of ["exists", "not_found"]) {
+      const matched = list.filter((r) => r.whatsappStatus === status).map((r) => r.id);
+      if (matched.length > 0) {
+        await prisma.contact.updateMany({ where: { id: { in: matched } }, data: { whatsappStatus: status } });
+      }
+    }
+
+    res.json({ results: list });
+  } catch (err: any) {
+    console.error(`[contacts] check-whatsapp-batch failed:`, err?.message ?? err);
     res.status(500).json({ error: "WhatsApp verification failed, try again" });
   }
 });

@@ -357,33 +357,81 @@ const Contacts = () => {
     });
   };
 
-  const CHECK_STAGGER_MS = 1200;
+  // Contacts per batch request (backend checks them in parallel across all
+  // connected accounts) and a short pause between batches.
+  const CHECK_BATCH_SIZE = 40;
+  const CHECK_BATCH_PAUSE_MS = 500;
 
-  // Sequential cancellable loop shared by "check selected" and "check all".
+  // Apply many statuses to the cached groups in one pass.
+  const applyStatuses = (statuses: Map<string, Contact["whatsappStatus"]>) => {
+    if (statuses.size === 0) return;
+    queryClient.setQueryData<ContactGroup[]>(["contactGroups"], (old) => {
+      if (!old) return old;
+      return old.map((g) => ({
+        ...g,
+        subGroups: g.subGroups.map((sg) =>
+          sg.contacts.some((c) => statuses.has(c.id))
+            ? {
+                ...sg,
+                contacts: sg.contacts.map((c) =>
+                  statuses.has(c.id) ? { ...c, whatsappStatus: statuses.get(c.id)! } : c
+                )
+              }
+            : sg
+        )
+      }));
+    });
+  };
+
+  // Cancellable batched loop shared by "check selected" and "check all".
   // Returns per-run tallies; callers decide whether to split/move afterwards.
   const runSequentialCheck = async (ids: string[]) => {
     let found = 0;
     let notFound = 0;
     let failed = 0;
     let abortedNoAccount = false;
-    for (let i = 0; i < ids.length; i++) {
+    let done = 0;
+    for (let start = 0; start < ids.length; start += CHECK_BATCH_SIZE) {
       if (checkCancelRef.current) break;
+      const batch = ids.slice(start, start + CHECK_BATCH_SIZE);
+      setCheckingIds((prev) => {
+        const next = new Set(prev);
+        batch.forEach((id) => next.add(id));
+        return next;
+      });
       try {
-        const data = await checkWhatsAppMutation.mutateAsync(ids[i]);
-        if (data.whatsappStatus === "exists") found++;
-        else notFound++;
+        const data: { results: { id: string; whatsappStatus?: Contact["whatsappStatus"]; error?: string }[] } =
+          await apiRequest(`/contacts/contacts/check-whatsapp-batch`, {
+            method: "POST",
+            body: JSON.stringify({ ids: batch })
+          });
+        const statuses = new Map<string, Contact["whatsappStatus"]>();
+        for (const r of data.results ?? []) {
+          if (r.whatsappStatus === "exists") found++;
+          else if (r.whatsappStatus === "not_found") notFound++;
+          else failed++;
+          if (r.whatsappStatus) statuses.set(r.id, r.whatsappStatus);
+        }
+        applyStatuses(statuses);
       } catch (err: any) {
-        failed++;
+        failed += batch.length;
         // No point hammering the rest when there is nothing to check with
         if (String(err?.message ?? "").includes("No connected")) {
           abortedNoAccount = true;
           toast.error(err.message || "Нет подключенных WhatsApp аккаунтов");
-          break;
         }
+      } finally {
+        setCheckingIds((prev) => {
+          const next = new Set(prev);
+          batch.forEach((id) => next.delete(id));
+          return next;
+        });
       }
-      setCheckProgress({ done: i + 1, total: ids.length });
-      if (i < ids.length - 1 && !checkCancelRef.current) {
-        await new Promise((r) => setTimeout(r, CHECK_STAGGER_MS));
+      if (abortedNoAccount) break;
+      done += batch.length;
+      setCheckProgress({ done, total: ids.length });
+      if (done < ids.length && !checkCancelRef.current) {
+        await new Promise((r) => setTimeout(r, CHECK_BATCH_PAUSE_MS));
       }
     }
     return { found, notFound, failed, abortedNoAccount, cancelled: checkCancelRef.current };
