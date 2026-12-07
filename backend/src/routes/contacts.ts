@@ -58,26 +58,45 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
   );
 }
 
-// DB rows can say CONNECTED while the browser process is gone (restart,
-// crash). The first live client wins instead of blindly taking accounts[0].
-async function getLiveClient() {
-  const accounts = await prisma.account.findMany({ where: { status: "CONNECTED" } });
-  for (const acc of accounts) {
-    const client = wsManager.getClient(acc.id);
-    if (client) return client;
-  }
-  return null;
+// DB rows can say CONNECTED while the browser behind them is gone, stuck on
+// the loading screen or hung. Such a client takes every isRegisteredUser call
+// into a 15s timeout, so each one is probed (WA state + own number known)
+// before it gets any checks. Probe results are cached briefly.
+const PROBE_TIMEOUT_MS = 4000;
+const PROBE_TTL_MS = 60_000;
+const probeCache = new WeakMap<object, { ok: boolean; at: number }>();
+
+function markClient(client: object, ok: boolean) {
+  probeCache.set(client, { ok, at: Date.now() });
 }
 
-/** All connected accounts that have a live browser client right now. */
+async function isClientHealthy(client: any): Promise<boolean> {
+  const cached = probeCache.get(client);
+  if (cached && Date.now() - cached.at < PROBE_TTL_MS) return cached.ok;
+  let ok = false;
+  try {
+    const state = await withTimeout<any>(client.getState(), PROBE_TIMEOUT_MS, "probe timed out");
+    ok = state === "CONNECTED" && !!client.info?.wid;
+  } catch {
+    ok = false;
+  }
+  markClient(client, ok);
+  return ok;
+}
+
+/** Connected accounts whose browser client actually responds right now. */
 async function getLiveClients() {
   const accounts = await prisma.account.findMany({ where: { status: "CONNECTED" }, select: { id: true } });
-  const clients = [];
-  for (const acc of accounts) {
-    const client = wsManager.getClient(acc.id);
-    if (client) clients.push(client);
-  }
-  return clients;
+  const candidates = accounts
+    .map((acc) => wsManager.getClient(acc.id))
+    .filter((c): c is NonNullable<typeof c> => !!c);
+  const healthy = await Promise.all(candidates.map((c) => isClientHealthy(c)));
+  return candidates.filter((_, i) => healthy[i]);
+}
+
+async function getLiveClient() {
+  const clients = await getLiveClients();
+  return clients[0] ?? null;
 }
 
 /** Batch WhatsApp check: ids per request, in-flight checks per account, total cap. */
@@ -400,7 +419,7 @@ router.post("/contacts/check-whatsapp-batch", async (req, res) => {
   try {
     const clients = await getLiveClients();
     if (clients.length === 0) {
-      return res.status(400).json({ error: "No connected WhatsApp accounts found to perform verification" });
+      return res.status(400).json({ error: "No connected WhatsApp accounts found to perform verification (all accounts offline or not responding)" });
     }
 
     const contacts = await prisma.contact.findMany({
@@ -410,13 +429,17 @@ router.post("/contacts/check-whatsapp-batch", async (req, res) => {
     const phoneById = new Map(contacts.map((c) => [c.id, c.phone.replace(/\D/g, "")]));
 
     const results = new Map<string, { id: string; whatsappStatus?: string; error?: string }>();
-    let next = 0;
+    // Work queue: a contact whose check timed out goes back once so another
+    // account can retry it; the account that timed out stops taking work.
+    const queue = ids.map((id) => ({ id, retried: false }));
+    const dead = new Set<object>();
     const workers = Math.min(clients.length * CHECK_PER_CLIENT, CHECK_MAX_PARALLEL, ids.length);
     await Promise.all(
       Array.from({ length: workers }, async (_, w) => {
         const client = clients[w % clients.length];
-        while (next < ids.length) {
-          const id = ids[next++];
+        while (queue.length > 0 && !dead.has(client)) {
+          const item = queue.shift()!;
+          const { id } = item;
           const phone = phoneById.get(id);
           if (phone === undefined) {
             results.set(id, { id, error: "Contact not found" });
@@ -434,12 +457,26 @@ router.post("/contacts/check-whatsapp-batch", async (req, res) => {
             );
             results.set(id, { id, whatsappStatus: registered ? "exists" : "not_found" });
           } catch (e: any) {
-            console.warn(`[contacts] batch check failed for ${phone}:`, e?.message ?? e);
-            results.set(id, { id, error: "WhatsApp verification failed" });
+            const msg = String(e?.message ?? e);
+            console.warn(`[contacts] batch check failed for ${phone}: ${msg}`);
+            if (msg.includes("timed out")) {
+              dead.add(client);
+              markClient(client, false);
+              console.warn(`[contacts] client ${(client as any).info?.wid?.user ?? "?"} not responding, dropped from checks`);
+            }
+            if (!item.retried && clients.some((c) => !dead.has(c))) {
+              queue.push({ id, retried: true });
+            } else {
+              results.set(id, { id, error: "WhatsApp verification failed" });
+            }
           }
         }
       })
     );
+    // Workers whose clients all died may leave items behind.
+    for (const { id } of queue) {
+      if (!results.has(id)) results.set(id, { id, error: "WhatsApp verification failed" });
+    }
 
     const list = ids.map((id) => results.get(id)!);
     for (const status of ["exists", "not_found"]) {
