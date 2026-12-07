@@ -37,7 +37,7 @@ const SWEEP_INTERVAL_MS = 30 * 1000;
  * client persists to .wwebjs_cache after a good launch), copy the new
  * <version>.html into backend/.wwebjs_cache/, update this constant, rebuild.
  */
-const PINNED_WEB_VERSION = "2.3000.1046948731";
+const PINNED_WEB_VERSION = "2.3000.1057683895";
 
 /** Init retries for transient Puppeteer crashes (see isTransientInitError). */
 const INIT_MAX_RETRIES = 3;
