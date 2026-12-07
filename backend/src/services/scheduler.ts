@@ -5,6 +5,7 @@ import { notifyCampaign } from "../lib/campaignEvents.js";
 import { mediaExists, mediaPath } from "../lib/campaignMedia.js";
 import { MessageMedia } from "whatsapp-web.js";
 import { logToSheet } from "../lib/sheetsLog.js";
+import { checkAccountSetting, getCheckClients, withTimeout } from "../lib/numberCheck.js";
 
 /** How many times a recipient is tried before it is written off as FAILED. */
 const MAX_ATTEMPTS = Number(process.env.MAX_SEND_ATTEMPTS) || 3;
@@ -381,11 +382,12 @@ class CampaignScheduler {
     if (recipient.contact.whatsappStatus !== "exists") {
       let registered: boolean | null = null;
       try {
+        // With CHECK_ACCOUNT set the lookup goes through that account only;
+        // if it is down the check is skipped rather than done by the sender.
+        const checker = checkAccountSetting() ? (await getCheckClients())[0] : client;
+        if (!checker) throw new Error(`check account ${checkAccountSetting()} unavailable, check skipped`);
         const digits = recipient.contact.phone.replace(/\D/g, "");
-        registered = await Promise.race([
-          client.isRegisteredUser(`${digits}@c.us`),
-          new Promise<never>((_, rej) => setTimeout(() => rej(new Error("check timeout")), 15000))
-        ]);
+        registered = await withTimeout(checker.isRegisteredUser(`${digits}@c.us`), 15000, "check timeout");
       } catch (e: any) {
         // Проверка не удалась (таймаут/сбой) — не бракуем номер, пробуем отправить как раньше.
         console.warn(`[Scheduler] Registration check failed for ${recipient.contact.phone}: ${e?.message}`);

@@ -1,7 +1,7 @@
 import { Router } from "express";
 import ExcelJS from "exceljs";
 import { prisma } from "../db.js";
-import { wsManager } from "../whatsapp.js";
+import { checkAccountSetting, getCheckClients, markClient, withTimeout } from "../lib/numberCheck.js";
 
 const router = Router();
 
@@ -41,67 +41,15 @@ function parseVarsArray(raw: unknown): string[] {
   }
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
-  let timer: NodeJS.Timeout;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(message)), ms);
-  });
-  return Promise.race([promise, timeout]).then(
-    (v) => {
-      clearTimeout(timer);
-      return v as T;
-    },
-    (e) => {
-      clearTimeout(timer);
-      throw e;
-    }
-  );
-}
-
-// DB rows can say CONNECTED while the browser behind them is gone, stuck on
-// the loading screen or hung. Such a client takes every isRegisteredUser call
-// into a 15s timeout, so each one is probed (WA state + own number known)
-// before it gets any checks. Probe results are cached briefly.
-const PROBE_TIMEOUT_MS = 4000;
-const PROBE_TTL_MS = 60_000;
-const probeCache = new WeakMap<object, { ok: boolean; at: number }>();
-
-function markClient(client: object, ok: boolean) {
-  probeCache.set(client, { ok, at: Date.now() });
-}
-
-async function isClientHealthy(client: any): Promise<boolean> {
-  const cached = probeCache.get(client);
-  if (cached && Date.now() - cached.at < PROBE_TTL_MS) return cached.ok;
-  let ok = false;
-  try {
-    const state = await withTimeout<any>(client.getState(), PROBE_TIMEOUT_MS, "probe timed out");
-    ok = state === "CONNECTED" && !!client.info?.wid;
-  } catch {
-    ok = false;
-  }
-  markClient(client, ok);
-  return ok;
-}
-
-/** Connected accounts whose browser client actually responds right now. */
-async function getLiveClients() {
-  const accounts = await prisma.account.findMany({ where: { status: "CONNECTED" }, select: { id: true } });
-  const candidates = accounts
-    .map((acc) => wsManager.getClient(acc.id))
-    .filter((c): c is NonNullable<typeof c> => !!c);
-  const healthy = await Promise.all(candidates.map((c) => isClientHealthy(c)));
-  return candidates.filter((_, i) => healthy[i]);
-}
-
 async function getLiveClient() {
-  const clients = await getLiveClients();
+  const clients = await getCheckClients();
   return clients[0] ?? null;
 }
 
-/** Batch WhatsApp check: ids per request, in-flight checks per account, total cap. */
+/** Batch WhatsApp check: ids per request; parallel checks per account and in total. */
 const MAX_CHECK_BATCH = 100;
-const CHECK_PER_CLIENT = 2;
+// A dedicated CHECK_ACCOUNT does all lookups alone, so it gets more lanes.
+const checkPerClient = () => (checkAccountSetting() ? 6 : 2);
 const CHECK_MAX_PARALLEL = 8;
 
 // GET all groups, subgroups, and contacts
@@ -374,7 +322,11 @@ router.post("/contacts/:id/check-whatsapp", async (req, res) => {
 
     const client = await getLiveClient();
     if (!client) {
-      return res.status(400).json({ error: "No connected WhatsApp accounts found to perform verification" });
+      return res.status(400).json({
+        error: checkAccountSetting()
+          ? `No connected WhatsApp accounts: check account ${checkAccountSetting()} is offline or not responding`
+          : "No connected WhatsApp accounts found to perform verification"
+      });
     }
 
     const cleanPhone = contact.phone.replace(/\D/g, "");
@@ -417,9 +369,11 @@ router.post("/contacts/check-whatsapp-batch", async (req, res) => {
     return res.status(400).json({ error: `Too many ids (max ${MAX_CHECK_BATCH})` });
   }
   try {
-    const clients = await getLiveClients();
+    const clients = await getCheckClients();
     if (clients.length === 0) {
-      return res.status(400).json({ error: "No connected WhatsApp accounts found to perform verification (all accounts offline or not responding)" });
+      return res.status(400).json({ error: checkAccountSetting()
+          ? `No connected WhatsApp accounts: check account ${checkAccountSetting()} is offline or not responding`
+          : "No connected WhatsApp accounts found to perform verification (all accounts offline or not responding)" });
     }
 
     const contacts = await prisma.contact.findMany({
@@ -433,7 +387,7 @@ router.post("/contacts/check-whatsapp-batch", async (req, res) => {
     // account can retry it; the account that timed out stops taking work.
     const queue = ids.map((id) => ({ id, retried: false }));
     const dead = new Set<object>();
-    const workers = Math.min(clients.length * CHECK_PER_CLIENT, CHECK_MAX_PARALLEL, ids.length);
+    const workers = Math.min(clients.length * checkPerClient(), CHECK_MAX_PARALLEL, ids.length);
     await Promise.all(
       Array.from({ length: workers }, async (_, w) => {
         const client = clients[w % clients.length];

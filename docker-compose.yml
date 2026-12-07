@@ -26,6 +26,9 @@ services:
       # sending profile (full number or its last digits).
       - UNLINK_NOTIFY_TO=${UNLINK_NOTIFY_TO:-}
       - UNLINK_NOTIFY_FROM=${UNLINK_NOTIFY_FROM:-}
+      # Account that checks numbers for WhatsApp (full number or its last digits).
+      # Set it to keep sending accounts out of mass number lookups.
+      - CHECK_ACCOUNT=${CHECK_ACCOUNT:-}
     restart: always
     healthcheck:
       # node:20-slim has no curl/wget — use node's own fetch against /health.
