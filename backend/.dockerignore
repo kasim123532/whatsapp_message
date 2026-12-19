@@ -6,3 +6,4 @@ data
 Dockerfile
 .dockerignore
 .git
+scripts/baileys-spike

@@ -11,6 +11,7 @@ import Templates from "./pages/Templates";
 import Campaigns from "./pages/Campaigns";
 import QrGenerator from "./pages/QrGenerator";
 import ProxyManagement from "./pages/ProxyManagement";
+import Settings from "./pages/Settings";
 import ConnectAccount from "./pages/ConnectAccount";
 import JoinAccount from "./pages/JoinAccount";
 import NotFound from "./pages/NotFound";
@@ -32,6 +33,7 @@ const Dashboard = () => (
         <Route path="/campaigns" element={<Campaigns />} />
         <Route path="/qr" element={<QrGenerator />} />
         <Route path="/proxies" element={<ProxyManagement />} />
+        <Route path="/settings" element={<Settings />} />
         <Route path="*" element={<NotFound />} />
       </Routes>
     </WebSocketProvider>

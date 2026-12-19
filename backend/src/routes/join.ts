@@ -2,6 +2,7 @@ import { Router } from "express";
 import { prisma } from "../db.js";
 import { isValidJoinKey, joinKey } from "../lib/auth.js";
 import { freeProxies } from "./accounts.js";
+import { getNewSessionEngine } from "../lib/engines.js";
 
 /** Never-scanned invite profiles allowed at once; each one is a live Chromium. */
 const MAX_PENDING = Number(process.env.JOIN_MAX_PENDING) || 10;
@@ -43,6 +44,7 @@ joinPublicRouter.post("/:key", async (req, res) => {
         name: autoName(),
         proxy: (await freeProxies())[0] || "",
         status: "DISCONNECTED",
+        engine: await getNewSessionEngine(),
         isDraft: true
       }
     });

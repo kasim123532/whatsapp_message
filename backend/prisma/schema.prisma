@@ -16,6 +16,10 @@ model Account {
   // Draft profiles are created by the QR page before anything is scanned. They
   // are swept away if nobody ever links a phone to them.
   isDraft    Boolean  @default(false)
+  // Which library drives this session: "wwebjs" (whatsapp-web.js, headless
+  // Chromium) or "baileys" (direct WebSocket). Fixed when the session is
+  // created, from Setting "newSessionEngine". See docs/BAILEYS_PLAN.md.
+  engine     String   @default("wwebjs")
   lastError  String?
   todaySent  Int      @default(0)
   // Local calendar day (YYYY-MM-DD) that `todaySent` is counting. The scheduler
@@ -32,6 +36,13 @@ model Account {
   // restarts its clock instead of deleting it out from under the scan.
   lastAttemptAt DateTime?
   createdAt  DateTime @default(now())
+}
+
+// Small key/value store for dashboard-editable settings (the /settings page).
+model Setting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
 }
 
 model Proxy {

@@ -13,6 +13,7 @@ import contactsRouter from "./routes/contacts.js";
 import templatesRouter from "./routes/templates.js";
 import campaignsRouter from "./routes/campaigns.js";
 import proxiesRouter from "./routes/proxies.js";
+import settingsRouter from "./routes/settings.js";
 import { ensureMediaDir } from "./lib/campaignMedia.js";
 import { joinPublicRouter, inviteLinkRouter } from "./routes/join.js";
 import { authRouter, requireAuth, isValidToken, warnIfOpen } from "./lib/auth.js";
@@ -74,6 +75,7 @@ app.use("/api/contacts", contactsRouter);
 app.use("/api/templates", templatesRouter);
 app.use("/api/campaigns", campaignsRouter);
 app.use("/api/proxies", proxiesRouter);
+app.use("/api/settings", settingsRouter);
 
 // Health check endpoint
 app.get("/health", (req, res) => {

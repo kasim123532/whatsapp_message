@@ -1,0 +1,11 @@
+{
+  "name": "baileys-spike",
+  "private": true,
+  "type": "module",
+  "description": "Phase 1 spike for docs/BAILEYS_PLAN.md. Not part of the app.",
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.2.4",
+    "pino": "^10.4.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}

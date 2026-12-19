@@ -19,6 +19,8 @@ export interface WhatsAppProfile {
   running?: boolean;
   /** QR scanned, pairing is still finishing. */
   linking?: boolean;
+  /** Library driving this session: whatsapp-web.js or Baileys. */
+  engine?: "wwebjs" | "baileys";
   /** Profiles created by the QR page, discarded again if never scanned. */
   isDraft?: boolean;
   lastError?: string | null;

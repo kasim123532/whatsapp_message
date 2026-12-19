@@ -3,6 +3,7 @@ import type { Account } from "@prisma/client";
 import { prisma } from "../db.js";
 import { wsManager, whatsappEvents } from "../whatsapp.js";
 import { parseProxy } from "../lib/proxy.js";
+import { getNewSessionEngine } from "../lib/engines.js";
 
 const router = Router();
 
@@ -243,6 +244,7 @@ router.post(
         name: cleanName(name),
         proxy: finalProxy,
         status: "DISCONNECTED",
+        engine: await getNewSessionEngine(),
         isDraft: draft === undefined ? true : Boolean(draft)
       }
     });
