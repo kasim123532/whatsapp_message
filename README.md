@@ -127,6 +127,7 @@ All of these are optional and have working defaults.
 | --- | --- | --- |
 | `PORT` | `5000` | Backend HTTP/WebSocket port. |
 | `DATABASE_URL` | `file:../data/database.db` | SQLite location. The compose file points it at the mounted volume. |
+| `APP_PASSWORD` | _(empty)_ | **Dashboard password.** Set it in `.env`. If empty, the dashboard and API are open to everyone (the backend logs a warning). Changing it logs everyone out. Login attempts are limited to one per 3 seconds. |
 | `TZ` | `Asia/Almaty` | **Important.** Campaign working hours and daily-limit rollover follow this clock. Without it the container runs on UTC and every send window is silently shifted. |
 | `QR_WINDOW_MS` | `180000` (3 min) | How long a generated QR code stays valid. |
 | `PENDING_GRACE_MS` | `120000` (2 min) | Extra time an unscanned profile survives after its QR expires before it is deleted. |
@@ -139,5 +140,5 @@ All of these are optional and have working defaults.
 
 ## Notes
 
-- The dashboard has **no authentication layer** and is intended for a trusted LAN or a network you control. Do not expose port `4628` directly to the public internet.
+- The dashboard is protected by a single shared password (`APP_PASSWORD` in `.env`). It is one password for everyone, not per-user accounts, and traffic is plain HTTP unless you put HTTPS in front (e.g. the Cloudflare tunnel). Use a long password and don't expose port `4628` to the public internet without HTTPS.
 - The app uses `whatsapp-web.js`, which automates a real WhatsApp Web session. Respect WhatsApp's terms and send responsibly — the pacing, working-hour, and daily-limit controls exist for that reason.

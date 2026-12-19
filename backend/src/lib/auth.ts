@@ -27,6 +27,19 @@ function safeEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(ha, hb);
 }
 
+/**
+ * Secret in the reusable invite link (/join/<key>). Derived from the password,
+ * so there is nothing extra to configure — and changing APP_PASSWORD revokes
+ * every invite link that was already sent out.
+ */
+export function joinKey(): string {
+  return sign("join-link").slice(0, 32);
+}
+
+export function isValidJoinKey(key: unknown): boolean {
+  return typeof key === "string" && safeEqual(key, joinKey());
+}
+
 function issueToken(): string {
   const exp = String(Date.now() + TOKEN_TTL_MS);
   return `${exp}.${sign(exp)}`;

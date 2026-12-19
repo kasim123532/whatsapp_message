@@ -23,6 +23,9 @@ const QR_WINDOW_MS = Number(process.env.QR_WINDOW_MS) || 3 * 60 * 1000;
  */
 const PENDING_GRACE_MS = Number(process.env.PENDING_GRACE_MS) || 2 * 60 * 1000;
 
+/** How long a rejected duplicate stays visible to the person who scanned it. */
+const DUPLICATE_MEMORY_MS = 60 * 60 * 1000;
+
 /** How often the janitor looks for never-linked profiles to collect. */
 const SWEEP_INTERVAL_MS = 30 * 1000;
 
@@ -154,6 +157,9 @@ class WhatsAppManager {
   private linking = new Set<string>();
   /** Sessions WhatsApp has revoked; the folder is wiped before the next QR login. */
   private deadSessions = new Set<string>();
+  /** Profiles dropped because their number was already linked elsewhere. Kept
+   * for a while so the shared /connect page can say so instead of "not found". */
+  private duplicates = new Map<string, { phone: string; at: number }>();
   /** Lost once, recovery in progress. Reported only if the recovery fails too. */
   private unlinkSuspects = new Map<string, string>();
   /** Already resumed once after a pairing that never became ready. */
@@ -795,6 +801,13 @@ class WhatsAppManager {
    * we just added, wipe the session and delete the row.
    */
   private async rejectDuplicate(id: string, phone: string): Promise<void> {
+    // Recorded first: the page polling this profile must not see a spinner (or
+    // a vanished row) while the device is being unlinked below.
+    const now = Date.now();
+    for (const [key, d] of this.duplicates) {
+      if (now - d.at > DUPLICATE_MEMORY_MS) this.duplicates.delete(key);
+    }
+    this.duplicates.set(id, { phone, at: now });
     console.warn(`[WhatsApp] ${id} linked +${phone}, which already belongs to another profile — removing it.`);
     try {
       await this.logout(id);
@@ -806,6 +819,13 @@ class WhatsAppManager {
       id,
       reason: `Номер +${phone} уже есть в другом профиле — дубликат удалён. Нажмите «Войти» на существующем профиле.`
     });
+  }
+
+  /** Set when this profile was rejected for scanning an already-linked number. */
+  getDuplicate(id: string): { phone: string } | null {
+    const d = this.duplicates.get(id);
+    if (!d || Date.now() - d.at > DUPLICATE_MEMORY_MS) return null;
+    return { phone: d.phone };
   }
 
   /** Drops profiles nobody ever scanned. */

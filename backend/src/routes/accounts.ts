@@ -83,7 +83,7 @@ function parseDailyLimit(value: unknown): number | null {
  * permanent IP: the value is copied onto the account row and never changes on
  * its own, so a restart or reconnect always exits through the same address.
  */
-async function freeProxies(): Promise<string[]> {
+export async function freeProxies(): Promise<string[]> {
   const [pool, used] = await Promise.all([
     prisma.proxy.findMany({ orderBy: { createdAt: "asc" } }),
     prisma.account.findMany({ where: { proxy: { not: "" } }, select: { proxy: true } })
@@ -273,6 +273,24 @@ router.get(
   "/:id/status",
   handle(async (req, res) => {
     const { id } = req.params;
+    // This number was already linked to another profile, so the fresh one was
+    // dropped. Tell the person at the link that nothing more is needed.
+    const duplicate = wsManager.getDuplicate(id);
+    if (duplicate) {
+      return res.json({
+        id,
+        duplicate: true,
+        // Only the tail: this endpoint is public.
+        phoneTail: duplicate.phone.slice(-4),
+        phone: null,
+        name: null,
+        status: "DISCONNECTED",
+        qr: null,
+        qrExpiresAt: null,
+        running: false,
+        linking: false
+      });
+    }
     const account = await prisma.account.findUnique({ where: { id } });
     if (!account) {
       return res.status(404).json({ error: "Ссылка недействительна: аккаунт не найден" });

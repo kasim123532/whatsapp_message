@@ -14,6 +14,7 @@ import templatesRouter from "./routes/templates.js";
 import campaignsRouter from "./routes/campaigns.js";
 import proxiesRouter from "./routes/proxies.js";
 import { ensureMediaDir } from "./lib/campaignMedia.js";
+import { joinPublicRouter, inviteLinkRouter } from "./routes/join.js";
 import { authRouter, requireAuth, isValidToken, warnIfOpen } from "./lib/auth.js";
 
 dotenv.config();
@@ -64,7 +65,10 @@ app.use(express.json({ limit: "2mb" }));
 
 // API Routes
 app.use("/api/auth", authRouter);
+// The invite link is opened by someone with no password; the key in the URL is the credential.
+app.use("/api/join", joinPublicRouter);
 app.use("/api", requireAuth);
+app.use("/api/invite-link", inviteLinkRouter);
 app.use("/api/accounts", accountsRouter);
 app.use("/api/contacts", contactsRouter);
 app.use("/api/templates", templatesRouter);

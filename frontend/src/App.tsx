@@ -12,6 +12,7 @@ import Campaigns from "./pages/Campaigns";
 import QrGenerator from "./pages/QrGenerator";
 import ProxyManagement from "./pages/ProxyManagement";
 import ConnectAccount from "./pages/ConnectAccount";
+import JoinAccount from "./pages/JoinAccount";
 import NotFound from "./pages/NotFound";
 import { AuthGate } from "@/components/AuthGate";
 import { ThemeProvider } from "next-themes";
@@ -19,7 +20,7 @@ import { ThemeProvider } from "next-themes";
 const queryClient = new QueryClient();
 
 // The dashboard sits behind a password and needs the live WebSocket; the
-// shareable /connect link is opened by outsiders, so it stays outside both.
+// shareable /connect and /join links are opened by outsiders, so it stays outside both.
 const Dashboard = () => (
   <AuthGate>
     <WebSocketProvider>
@@ -46,6 +47,7 @@ const App = () => (
         <BrowserRouter>
           <Routes>
             <Route path="/connect/:id" element={<ConnectAccount />} />
+            <Route path="/join/:key" element={<JoinAccount />} />
             <Route path="*" element={<Dashboard />} />
           </Routes>
         </BrowserRouter>

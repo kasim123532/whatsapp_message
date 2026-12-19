@@ -13,6 +13,9 @@ interface AccountStatus {
   qrExpiresAt: number | null;
   running: boolean;
   linking?: boolean;
+  /** The scanned number was already connected; this profile was dropped. */
+  duplicate?: boolean;
+  phoneTail?: string;
 }
 
 function formatCountdown(msLeft: number) {
@@ -47,6 +50,7 @@ const ConnectAccount = () => {
         if (cancelled || !res) return;
         // Kick off the very first handshake for a link that was just opened.
         if (
+          !res.duplicate &&
           !startedRef.current &&
           res.status !== "CONNECTED" &&
           res.status !== "CONNECTING" &&
@@ -84,6 +88,7 @@ const ConnectAccount = () => {
     }
   };
 
+  const duplicate = !!data?.duplicate;
   const connected = data?.status === "CONNECTED";
   // Once the server has stopped the browser without a QR on screen, the code is
   // gone for good until somebody asks for a new one.
@@ -91,6 +96,7 @@ const ConnectAccount = () => {
   // row still reads "not running" — don't call that expired.
   const expired =
     !!data &&
+    !duplicate &&
     !connected &&
     !data.qr &&
     !data.running &&
@@ -116,7 +122,18 @@ const ConnectAccount = () => {
           </div>
         )}
 
-        {!error && !connected && (
+        {!error && duplicate && (
+          <div className="flex flex-col items-center gap-2 py-8">
+            <CheckCircle2 className="h-16 w-16 text-wa-green" />
+            <p className="font-medium">Этот номер уже подключён</p>
+            <p className="text-sm text-muted-foreground">
+              {data?.phoneTail ? `WhatsApp …${data.phoneTail} уже есть в системе. ` : ""}
+              Подключать его повторно не нужно — можно закрыть эту страницу.
+            </p>
+          </div>
+        )}
+
+        {!error && !connected && !duplicate && (
           <>
             {expired ? (
               <div className="border-2 border-dashed border-destructive/40 rounded-lg p-6 flex flex-col items-center gap-3">
