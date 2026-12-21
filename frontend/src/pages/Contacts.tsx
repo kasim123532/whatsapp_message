@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { DashboardLayout } from "@/components/DashboardLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -19,8 +19,11 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest, API_URL, authHeaders } from "@/lib/api";
 import { toast } from "sonner";
 import { Contact, ContactGroup } from "@/types";
+import { contactMatches, parseQuery, splitByTokens } from "@/lib/contactSearch";
 
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100];
+/** Сколько результатов глобального поиска рисуем сразу (остальное — уточнить запрос). */
+const GLOBAL_RESULTS_LIMIT = 200;
 
 // Состояние дерева папок переживает перезагрузку страницы (браузерный localStorage).
 const UI_KEY = "contacts.ui.v1";
@@ -41,6 +44,10 @@ const loadUi = (): UiState => {
 const Contacts = () => {
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
+  // "all" — искать по всем контактам, "sub" — только в открытой подгруппе.
+  const [searchScope, setSearchScope] = useState<"all" | "sub">("all");
+  const deferredSearch = useDeferredValue(search);
+  const searchTokens = useMemo(() => parseQuery(deferredSearch), [deferredSearch]);
   const [selectedSubGroup, setSelectedSubGroup] = useState<{ groupId: string; subGroupId: string } | null>(
     () => loadUi().selected ?? null
   );
@@ -528,13 +535,46 @@ const Contacts = () => {
 
   const filteredContacts = useMemo(() => {
     if (!activeSubGroup) return [];
-    const q = search.toLowerCase();
-    return activeSubGroup.contacts.filter(
-      (c) =>
-        c.name.toLowerCase().includes(q) ||
-        c.phone.includes(search)
+    if (searchTokens.length === 0) return activeSubGroup.contacts;
+    const group = groups.find((g) => g.id === selectedSubGroup?.groupId);
+    return activeSubGroup.contacts.filter((c) =>
+      contactMatches(c, searchTokens, { groupName: group?.name, subGroupName: activeSubGroup.name })
     );
-  }, [activeSubGroup, search]);
+  }, [activeSubGroup, groups, selectedSubGroup?.groupId, searchTokens]);
+
+  // Глобальный поиск: все контакты всех групп, по всем данным.
+  const globalMode = searchTokens.length > 0 && (searchScope === "all" || !activeSubGroup);
+  const globalResults = useMemo(() => {
+    if (!globalMode) return [];
+    const out: { contact: Contact; groupId: string; groupName: string; subGroupId: string; subGroupName: string }[] = [];
+    for (const g of groups) {
+      for (const sg of g.subGroups) {
+        for (const c of sg.contacts) {
+          if (contactMatches(c, searchTokens, { groupName: g.name, subGroupName: sg.name })) {
+            out.push({ contact: c, groupId: g.id, groupName: g.name, subGroupId: sg.id, subGroupName: sg.name });
+          }
+        }
+      }
+    }
+    return out;
+  }, [globalMode, groups, searchTokens]);
+
+  const openSearchResult = (groupId: string, subGroupId: string) => {
+    setSelectedSubGroup({ groupId, subGroupId });
+    setExpandedGroups((prev) => ({ ...prev, [groupId]: true }));
+    setOpenFolderId(groupId);
+    // Остаёмся с тем же запросом, но уже внутри подгруппы — контакт виден в контексте.
+    setSearchScope("sub");
+  };
+
+  const renderHighlighted = (text: string) =>
+    splitByTokens(text, searchTokens).map((part, i) =>
+      part.match ? (
+        <mark key={i} className="rounded-sm bg-primary/20 text-foreground px-0.5">{part.text}</mark>
+      ) : (
+        <Fragment key={i}>{part.text}</Fragment>
+      )
+    );
 
   // Reset selection + page when switching subgroups; reset page on search
   useEffect(() => {
@@ -764,6 +804,51 @@ const Contacts = () => {
             </Dialog>
           </div>
         </motion.div>
+
+        {/* Search across every contact and all of its data */}
+        {!isLoading && totalContacts > 0 && (
+          <div className="flex flex-col sm:flex-row gap-2">
+            <div className="relative flex-1">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+              <Input
+                className="pl-9 pr-9"
+                placeholder="Поиск по всем контактам: имя, номер, поля, группа…"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                onKeyDown={(e) => e.key === "Escape" && setSearch("")}
+              />
+              {search && (
+                <button
+                  type="button"
+                  title="Очистить поиск"
+                  onClick={() => setSearch("")}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded hover:bg-muted"
+                >
+                  <X className="h-4 w-4 text-muted-foreground" />
+                </button>
+              )}
+            </div>
+            {activeSubGroup && (
+              <div className="flex rounded-md border border-border overflow-hidden shrink-0 text-sm">
+                <button
+                  type="button"
+                  onClick={() => setSearchScope("all")}
+                  className={`px-3 py-2 transition-colors ${searchScope === "all" ? "bg-accent text-accent-foreground" : "hover:bg-muted"}`}
+                >
+                  Везде
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSearchScope("sub")}
+                  title={`Только в «${activeSubGroup.name}»`}
+                  className={`px-3 py-2 border-l border-border transition-colors max-w-[200px] truncate ${searchScope === "sub" ? "bg-accent text-accent-foreground" : "hover:bg-muted"}`}
+                >
+                  В «{activeSubGroup.name}»
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {isLoading ? (
           <div className="flex justify-center items-center py-20">
@@ -1005,7 +1090,78 @@ const Contacts = () => {
               animate={{ opacity: 1, x: 0 }}
               className="lg:col-span-2"
             >
-              <Card>
+              {globalMode && (
+                <Card>
+                  <CardHeader>
+                    <CardTitle className="text-lg font-display flex items-center gap-2">
+                      <Search className="h-4 w-4 text-primary" /> Результаты поиска
+                      <Badge variant="secondary">{globalResults.length}</Badge>
+                    </CardTitle>
+                    <p className="text-xs text-muted-foreground">
+                      Ищем «{search.trim()}» во всех группах · все слова должны совпасть
+                    </p>
+                  </CardHeader>
+                  <CardContent>
+                    {globalResults.length === 0 && (
+                      <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
+                        <Search className="h-10 w-10 mb-3 opacity-40" />
+                        <p className="text-sm">Ничего не найдено</p>
+                      </div>
+                    )}
+                    <div className="space-y-1.5">
+                      {globalResults.slice(0, GLOBAL_RESULTS_LIMIT).map(({ contact: c, groupId, groupName, subGroupId, subGroupName }) => (
+                        <div
+                          key={c.id}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => openSearchResult(groupId, subGroupId)}
+                          onKeyDown={(e) => e.key === "Enter" && openSearchResult(groupId, subGroupId)}
+                          title="Открыть подгруппу"
+                          className="flex items-center justify-between gap-3 p-3 rounded-lg hover:bg-muted/50 transition-colors cursor-pointer"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div className="h-9 w-9 rounded-full gradient-primary flex items-center justify-center text-primary-foreground font-semibold text-xs shrink-0">
+                              {c.name ? c.name.slice(0, 2).toUpperCase() : "CO"}
+                            </div>
+                            <div className="min-w-0">
+                              <p className="font-medium text-sm truncate">
+                                {c.name ? renderHighlighted(c.name) : <>+{renderHighlighted(c.phone)}</>}
+                              </p>
+                              <p className="text-xs text-muted-foreground flex items-center gap-1">
+                                <Phone className="h-3 w-3 shrink-0" />
+                                <span>+{renderHighlighted(c.phone)}</span>
+                              </p>
+                              {Object.keys(c.variables).length > 0 && (
+                                <p className="text-xs text-primary/70 break-words">
+                                  {Object.entries(c.variables).map(([k, v], i) => (
+                                    <Fragment key={k}>
+                                      {i > 0 && ", "}
+                                      {k}={renderHighlighted(String(v ?? ""))}
+                                    </Fragment>
+                                  ))}
+                                </p>
+                              )}
+                              <p className="text-xs text-muted-foreground flex items-center gap-1 mt-0.5">
+                                <FolderOpen className="h-3 w-3 shrink-0" />
+                                <span className="truncate">
+                                  {renderHighlighted(groupName)} <ChevronRight className="inline h-3 w-3" /> {renderHighlighted(subGroupName)}
+                                </span>
+                              </p>
+                            </div>
+                          </div>
+                          <div className="shrink-0">{whatsappIcon(c.whatsappStatus)}</div>
+                        </div>
+                      ))}
+                    </div>
+                    {globalResults.length > GLOBAL_RESULTS_LIMIT && (
+                      <p className="text-xs text-muted-foreground text-center mt-4 pt-4 border-t">
+                        Показаны первые {GLOBAL_RESULTS_LIMIT} из {globalResults.length} — уточните запрос
+                      </p>
+                    )}
+                  </CardContent>
+                </Card>
+              )}
+              <Card className={globalMode ? "hidden" : undefined}>
                 <CardHeader>
                   {activeSubGroup ? (
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1056,17 +1212,6 @@ const Contacts = () => {
                     <CardTitle className="text-lg font-display text-muted-foreground">
                       Выберите подгруппу слева
                     </CardTitle>
-                  )}
-                  {activeSubGroup && (
-                    <div className="relative mt-2">
-                      <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-                      <Input
-                        className="pl-9"
-                        placeholder="Поиск по имени или номеру…"
-                        value={search}
-                        onChange={(e) => setSearch(e.target.value)}
-                      />
-                    </div>
                   )}
                   {activeSubGroup && filteredContacts.length > 0 && (
                     <div className="flex items-center justify-between gap-2 mt-3 rounded-md bg-muted/50 px-3 py-2">
@@ -1211,7 +1356,7 @@ const Contacts = () => {
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mt-4 pt-4 border-t">
                       <p className="text-xs text-muted-foreground">
                         Показано {from}–{to} из {filteredContacts.length}
-                        {search && ` (поиск: "${search}")`}
+                        {search.trim() && ` (поиск: "${search.trim()}")`}
                       </p>
                       <div className="flex items-center gap-2 flex-wrap">
                         <Select value={String(pageSize)} onValueChange={(v) => { setPageSize(Number(v)); setPage(1); }}>
