@@ -1,7 +1,8 @@
 import { prisma } from "../db.js";
 import { wsManager } from "../whatsapp.js";
+import type { WaClient } from "../engines/types.js";
 
-// Which account looks numbers up in WhatsApp (isRegisteredUser).
+// Which account looks numbers up in WhatsApp (WaClient.isRegistered).
 // CHECK_ACCOUNT — full number or its last digits. When set, every check
 // (contacts page and the pre-send check in campaigns) goes through that
 // account only, so sending accounts never do mass lookups of unknown numbers.
@@ -31,7 +32,7 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, message: string)
 }
 
 // DB rows can say CONNECTED while the browser behind them is gone, stuck on
-// the loading screen or hung. Such a client takes every isRegisteredUser call
+// the loading screen or hung. Such a client takes every isRegistered call
 // into a timeout, so each one is probed (WA state + own number known) before
 // it gets any checks. Probe results are cached briefly.
 const PROBE_TIMEOUT_MS = 4000;
@@ -42,13 +43,12 @@ export function markClient(client: object, ok: boolean) {
   probeCache.set(client, { ok, at: Date.now() });
 }
 
-async function isClientHealthy(client: any): Promise<boolean> {
+async function isClientHealthy(client: WaClient): Promise<boolean> {
   const cached = probeCache.get(client);
   if (cached && Date.now() - cached.at < PROBE_TTL_MS) return cached.ok;
   let ok = false;
   try {
-    const state = await withTimeout<any>(client.getState(), PROBE_TIMEOUT_MS, "probe timed out");
-    ok = state === "CONNECTED" && !!client.info?.wid;
+    ok = await withTimeout(client.isHealthy(), PROBE_TIMEOUT_MS, "probe timed out");
   } catch {
     ok = false;
   }
@@ -60,7 +60,7 @@ async function isClientHealthy(client: any): Promise<boolean> {
  * Responsive clients allowed to check numbers: only the CHECK_ACCOUNT
  * profile when it is set, otherwise every connected account.
  */
-export async function getCheckClients() {
+export async function getCheckClients(): Promise<WaClient[]> {
   const only = checkAccountSetting();
   const accounts = await prisma.account.findMany({
     where: { status: "CONNECTED", ...(only ? { phone: { endsWith: only } } : {}) },

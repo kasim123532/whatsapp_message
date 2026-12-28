@@ -1,6 +1,21 @@
 # Plan: adding Baileys and moving sessions to it
 
-Status: **Phase 0 done** (settings page, `Account.engine`, `Setting` table, engine registry with Baileys switched off). Everything below Phase 0 is not started.
+Status (2026-12-28):
+- **Phase 0 done** (settings page, `Account.engine`, `Setting` table, engine registry with Baileys switched off).
+- **Phase 1 spike mostly done**, see section 2b. Still open: proxy, several sockets in one process, unlink from the phone.
+- **Phase 2 code written, not deployed.** `engines/types.ts`, `engines/wwebjsClient.ts`, `getClient()` returns `WaClient`, the four call sites use it, `tsc` passes. The acceptance run (campaign on a test group, number check, unlink alert) has not been done, because it needs a backend rebuild and restart.
+- **Phase 3 code written, not deployed, Baileys still switched off** (`ENGINE_AVAILABLE.baileys = false`). See "Phase 3 as built" below. Checked so far: `tsc`, 13 lifecycle tests on a fake socket (`npm test` in `backend/`), and the compiled build loading the real library and receiving a QR from WhatsApp in about 1 s. **Not checked: any real link or send through the manager, media upload through a proxy, and the rows of section 6 that need a linked phone.**
+- **Tested without a phone (2026-12-28)**, in a throwaway container built from the same Dockerfile (Node 20, empty database, live container untouched): the image builds; the server boots; a wwebjs profile still gets its QR (6 s) and cancels cleanly after the refactor; a Baileys profile gets a QR through the normal routes (1.5 s), a second connect gets 409, the QR window expires with `qr_expired`, "обновить код" gives a new code, disconnect and delete remove `sessions/baileys-<id>`, and the janitor sweeps never-linked drafts of both engines; `PUT /api/settings` still refuses Baileys. **Proxy:** through a local authenticated HTTP proxy the WebSocket to `web.whatsapp.com:443` went through the tunnel and produced a QR in 1 s; a wrong password closes with 407 and a dead proxy with 408. SOCKS and media upload through a proxy are untested.
+- **Tested on the spare number (2026-12-28 evening)**, in the same kind of throwaway container, with the spike's linked session copied in as `sessions/baileys-<id>` (the spike was stopped first; the session, updated, is back in `scripts/baileys-spike/auth`):
+  - Login with stored credentials: `CONNECTED` in 2 s, no QR, phone and name saved.
+  - Number check through the Contacts routes: 3 numbers in 332 ms in one query; an unregistered number came back `not_found`.
+  - Text campaign through the scheduler: sent, message id stored; the unregistered contact was marked `FAILED "Нет WhatsApp"` with no pause. Photo campaign with caption: sent. The pause after a send came out at 19 s of a 20-25 s interval, so the typing wait is counted inside it. **Arrival on the receiving phone (+77059931051) is not confirmed yet.**
+  - Network cut for 75 s: `getClient()` empty, row stayed `CONNECTED` with the reconnecting message and its cause, reconnected within 5 s of the network coming back, message cleared.
+  - Container restart: resumed by itself without a QR.
+  - Memory: the whole backend process with one linked Baileys account is 129 MB RSS (87 MB by the container's own count), against about 630 MB and more for one Chromium account.
+  - Still untested: scanning a QR into the new manager, unlink from the phone, several linked sockets in one process, SOCKS, media through a proxy.
+  - **Mistake to know about:** the number `77000000013`, used as a "does not exist" example, is a real WhatsApp account and received the text test message. Use numbers with an impossible length for negative tests.
+- Phases 4-7 not started.
 
 Facts about Baileys come from knowledge plus `npm view` on 2026-12-19: `@whiskeysockets/baileys` latest `7.2.4` (published 2026-12-17), `legacy` tag `6.7.24`, `engines.node >= 20`. Confirmed in the 7.2.4 typings: the `DisconnectReason` codes, `requestPairingCode(phone)`, and the `agent`/`fetchAgent` options. Anything else marked **verify** must be confirmed against the 7.2.4 typings in the Phase 1 spike before code depends on it.
 
@@ -62,14 +77,18 @@ All WhatsApp access goes through one singleton, `wsManager` (`backend/src/whatsa
 | RSS, whole Node process with 1 linked socket | 136 MB at link time, 140 MB a minute later. This includes Node itself and the library, so the per-account cost on top of the first one will be lower; measure with several sockets before relying on it |
 | Typing presence (`composing`) | **Unverified.** Sent with and without going `available` first; the receiving phone showed nothing, but it also showed nothing when a normal phone typed to it, so the viewing side is suspect. Retest later with a different viewing phone. Until it is confirmed visible, treat the typing step as unproven and keep it behind a setting | 
 | Session resume after process restart | Works: reconnected in 1.7 s with no QR or code |
-| Still to test | proxy, 24 h soak, several sockets in one process, unlink from the phone, image send |
+| Image send with caption | Works: 42 KB PNG sent in about 1.1 s, arrived as a normal photo with its caption (confirmed by the receiver) |
+| Plain text send | Works, arrived normally (confirmed by the receiver) |
+| Soak, 1 socket, 2026-12-19 20:25 to 2026-12-28 (8.8 days, still running) | Never logged out and never needed a rescan. **28 transient closes**, about 3 a day: 18 x `428 connectionClosed`, 7 x `503 unavailableService`, 3 x `408 timedOut`. Each reconnected by itself, usually within 5 s (one needed a second try, 33 s). None in the last 2.2 days. Process memory: peak RSS 140 MB; now 31 MB resident plus 75 MB swapped out by the host, so about 106 MB, flat |
+| What the soak means for the success criteria | The "at most 1 unplanned disconnect per account per week" target in section 1 cannot be met if short self-healing closes count. Decide whether it should mean "needs a human" (rescan or restart), which the soak met with zero. Either way a send that lands during a 5 s gap must be retried, not failed |
+| Still to test | **proxy** (no proxy available yet; `agent`/`fetchAgent` exist in the typings but are unexercised), several sockets in one process, unlink from the phone (run after the soak, because it ends the session) |
 
 ## 3. Baileys facts that shape the design
 
 1. **Connection model.** `makeWASocket(config)` returns a socket. State arrives via `sock.ev.on("connection.update", ...)` with `qr`, `connection` (`connecting|open|close`) and `lastDisconnect.error.output.statusCode`. Credentials arrive via `creds.update` and **must be persisted every time** or the session is lost on restart.
 2. **QR.** `qr` is a raw string. Render it with the `qrcode` package already in the backend. Baileys rotates the QR itself. **Measured 2026-12-19 (7.2.4):** the first QR appears about 1 s after connecting, the second 60 s later, the third 20 s after that, so the first code lives 60 s and later ones 20 s. It rotates up to a limit (not yet measured) and then closes the connection. So `qrExpiresAt` must be set per `qr` event, not once per 3-minute window.
 3. **Restart after scan.** After a successful scan WhatsApp closes the socket with status `515 restartRequired`. This is normal: create a **new socket with the same auth state**. It maps to our `linking` state and must not be treated as a failure.
-4. **Disconnect reasons** (`DisconnectReason`, **verify** against typings): `loggedOut 401` (unlinked from phone, treat like wwebjs `LOGOUT`), `forbidden 403`, `badSession 500`, `connectionReplaced 440` (same session opened elsewhere, do **not** reconnect in a loop), `restartRequired 515`, `connectionClosed 428`, `connectionLost 408`, `timedOut 408`, `multideviceMismatch 411`, `unavailableService 503`.
+4. **Disconnect reasons** (`DisconnectReason`, **verify** against typings): `loggedOut 401` (unlinked from phone, treat like wwebjs `LOGOUT`), `forbidden 403`, `badSession 500` (in 7.2.4 a server error with valid credentials: reconnect, do not park), `connectionReplaced 440` (same session opened elsewhere, do **not** reconnect in a loop), `restartRequired 515`, `connectionClosed 428`, `connectionLost 408`, `timedOut 408`, `multideviceMismatch 411`, `unavailableService 503`.
 5. **Auth storage.** `useMultiFileAuthState(dir)` works but its docs advise against it for heavy production use, because it writes many small files. For 10–50 accounts it is acceptable if wrapped for **atomic writes** (write temp file, then rename) and a per-account directory `sessions/baileys-<id>/`. A later option is a SQLite-backed auth state.
 6. **Number check.** `sock.onWhatsApp(...jids)` accepts several numbers per call and returns `{jid, exists}`. **Measured:** numbers that are not registered are simply **absent** from the result (7 asked, 2 returned), so `isRegistered()` must be `results.some(r => r.exists && r.jid matches)`, never "not `exists: false`". 4-7 numbers took about 260 ms in one call. This is cheaper than the browser round trip and removes most of the batching logic in `numberCheck.ts`.
 7. **Sending.** `sock.sendMessage(jid, { text })` and `{ image: Buffer|{url}, caption, mimetype }`. JID form is `<digits>@s.whatsapp.net` (not `@c.us`). The returned object has `key.id`.
@@ -166,7 +185,7 @@ A standalone script, `backend/scripts/baileys-spike.ts`, not wired into the app.
 - **Gate:** RSS at most 120 MB per socket, proxy works, no unexplained disconnects in 24 h, sends reach the phone as normal chats (no "waiting for this message").
 - **If it fails:** stop here; the only cost is a day. Fall back to the browser trimming options (headless shell, flags, memory limit, parking idle accounts).
 
-### Phase 2: Engine-neutral client (1 day)
+### Phase 2: Engine-neutral client (code written 2026-12-28, acceptance pending)
 - Add `engines/types.ts` and `engines/wwebjsClient.ts`.
 - Change `getClient()` to return `WaClient`; update the four call-site files from section 2.
 - Move `MessageMedia` use into the wwebjs adapter; the scheduler passes a file path and mime.
@@ -185,6 +204,32 @@ Build in this order, each step testable on its own:
 8. `EngineRouter` facade wired in as `wsManager`; unit tests with a fake socket for the lifecycle map in 4.3.
 - **Acceptance:** all of the manual test matrix in section 6, on the spare number, with the feature still hidden.
 - **Rollback:** the router falls through to wwebjs for every account (no account has `engine = "baileys"` yet).
+
+#### Phase 3 as built (2026-12-28)
+
+Files: `engines/shared.ts` (event bus, timing constants, `takeOverPhone`, `EngineHost`), `engines/baileysLib.ts` (the only place that imports the library), `engines/baileysManager.ts`, `engines/baileysClient.ts`, `whatsapp.ts` (now the `EngineRouter`, still exported as `wsManager`), `test/baileysManager.test.ts`. The old manager moved unchanged in behavior to `engines/wwebjsManager.ts`.
+
+Where it differs from the plan above, and why:
+
+| Plan said | Built | Reason |
+| --- | --- | --- |
+| Write an atomic auth-state wrapper (step 1) | Uses the library's `useMultiFileAuthState` as is | 7.2.4 already writes through a temp file and rename and keeps a `.bak` of every file. It also ships `useSqliteAuthState`, the better choice if accounts grow past a few dozen |
+| Own `getMessage` cache of 500 (step 1) | Library `recentMessageCache` set to 500, plus a 500-message map per account as the `getMessage` fallback | The library cache is per socket and is lost on each reconnect; the per-account map survives reconnects |
+| `badSession 500` parks the account | Treated as a dropped connection, reconnects with backoff | The 7.2.4 typings say 500 is a server error and the credentials stay valid |
+| `qrExpiresAt` per `qr` event | One countdown for the whole 3-minute window, as for wwebjs | The dashboard replaces the picture on every `qr` event anyway. If Baileys stops issuing codes first, the profile gets `qr_expired` then |
+| `fetchLatestBaileysVersion` as in the spike | The WA version bundled with the pinned library; `BAILEYS_WA_VERSION=2.3000.x` overrides it | No network call at start, same version on every launch. The bundled one is the version the spike ran on |
+| Baileys is ESM-only | Loaded with `import()` on the first Baileys connect | The backend compiles to CommonJS. With no Baileys account the library is never loaded |
+
+Behavior worth knowing:
+
+- **Dropped connections** (428, 408, 503, 500, network errors) reconnect by themselves: 2 s, 4 s, 8 s and so on up to 60 s, with jitter, forever. `getClient()` returns nothing while the socket is down, so the scheduler does not claim recipients for that account. The row stays `CONNECTED`; after 3 failed attempts in a row `lastError` says it is reconnecting, and it clears on the next `open`.
+- **Resume keeps the stored status** instead of writing `CONNECTING`, so a restart in the middle of a reconnect still resumes the account.
+- **401 and 403**: status `BANNED`, 3 retries (5 s, 15 s, 60 s), then parked. The session folder is wiped on the next manual login, not before.
+- **440**: stops, no reconnect. **411**: stops.
+- **Number checks** made within 40 ms share one `onWhatsApp` query (up to 50 numbers). An empty answer from the library is an error, never "not on WhatsApp".
+- **Typing presence** is on by default; `BAILEYS_TYPING=0` turns it off. Its wait is counted inside the account's pause (`scheduler.ts`, `paceFrom`).
+- **Cross-engine**: duplicate-number checks and the janitor go through the router, so a number owned by a live profile on one engine is not taken over by a scan on the other. The wwebjs manager now resumes only `engine = "wwebjs"` rows.
+- **Not built yet**: pairing code on `/connect/:id` (Phase 4), the per-engine RAM line (Phase 5), the "Перевести на Baileys" action (Phase 6).
 
 ### Phase 4: Turn it on for new sessions (0.5 day)
 - Flip `ENGINE_AVAILABLE.baileys = true`; the `/settings` switch becomes active.

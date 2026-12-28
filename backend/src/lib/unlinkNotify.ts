@@ -57,7 +57,7 @@ async function flush() {
       let timer: NodeJS.Timeout | undefined;
       try {
         await Promise.race([
-          client.sendMessage(`${to}@c.us`, text),
+          client.sendText(to, text),
           new Promise<never>((_, rej) => {
             timer = setTimeout(() => rej(new Error("send timeout")), SEND_TIMEOUT_MS);
           })

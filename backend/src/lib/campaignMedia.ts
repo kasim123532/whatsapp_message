@@ -28,6 +28,14 @@ export function mediaPath(fileName: string): string | null {
   return path.dirname(full) === path.resolve(MEDIA_DIR) ? full : null;
 }
 
+/** MIME of a stored photo, from the extension sniffImage() gave it on upload. */
+export function mediaMime(fileName: string): string {
+  const ext = path.extname(fileName).slice(1).toLowerCase();
+  if (ext === "png") return "image/png";
+  if (ext === "webp") return "image/webp";
+  return "image/jpeg";
+}
+
 export function mediaExists(fileName: string | null | undefined): boolean {
   if (!fileName) return false;
   const full = mediaPath(fileName);

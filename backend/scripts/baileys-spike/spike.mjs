@@ -9,6 +9,7 @@
 //   send  7701... hello world   plain send
 //   typing 7701... hello world  composing presence, delay, then send
 //   otyping 7701... hello world same, but goes online first and offline after
+//   image 7701... /path/a.png caption   photo with caption
 //   rss                         memory now
 //   quit
 import makeWASocket, {
@@ -131,6 +132,15 @@ function start() {
   });
 }
 
+async function sendImage(phone, file, caption) {
+  const to = `${phone.replace(/\D/g, "")}@s.whatsapp.net`;
+  const buf = fs.readFileSync(file);
+  const t = Date.now();
+  const msg = await sock.sendMessage(to, { image: buf, caption, mimetype: "image/png" });
+  if (msg?.key?.id) sent.set(msg.key.id, msg.message);
+  log(`sent image (${buf.length} bytes) to +${phone} in ${Date.now() - t}ms id=${msg?.key?.id}`);
+}
+
 const jid = (p) => `${p.replace(/\D/g, "")}@s.whatsapp.net`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -173,6 +183,9 @@ rl.on("line", async (line) => {
       const t = Date.now();
       const res = await sock.onWhatsApp(...nums.map(jid));
       log(`onWhatsApp ${nums.length} numbers in ${Date.now() - t}ms:`, JSON.stringify(res));
+    } else if (cmd === "image") {
+      const [phone, file, ...words] = rest;
+      await sendImage(phone, file, words.join(" ") || undefined);
     } else if (cmd === "send" || cmd === "typing" || cmd === "otyping") {
       const [phone, ...words] = rest;
       await sendText(phone, words.join(" ") || "test", cmd !== "send", cmd === "otyping");

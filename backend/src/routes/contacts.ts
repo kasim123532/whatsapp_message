@@ -334,7 +334,7 @@ router.post("/contacts/:id/check-whatsapp", async (req, res) => {
       return res.status(400).json({ error: "Contact has no valid phone number" });
     }
     const registered = await withTimeout(
-      client.isRegisteredUser(`${cleanPhone}@c.us`),
+      client.isRegistered(cleanPhone),
       CHECK_TIMEOUT_MS,
       "WhatsApp verification timed out"
     );
@@ -405,7 +405,7 @@ router.post("/contacts/check-whatsapp-batch", async (req, res) => {
           }
           try {
             const registered = await withTimeout(
-              client.isRegisteredUser(`${phone}@c.us`),
+              client.isRegistered(phone),
               CHECK_TIMEOUT_MS,
               "WhatsApp verification timed out"
             );
@@ -416,7 +416,7 @@ router.post("/contacts/check-whatsapp-batch", async (req, res) => {
             if (msg.includes("timed out")) {
               dead.add(client);
               markClient(client, false);
-              console.warn(`[contacts] client ${(client as any).info?.wid?.user ?? "?"} not responding, dropped from checks`);
+              console.warn(`[contacts] client ${client.phone() ?? "?"} not responding, dropped from checks`);
             }
             if (!item.retried && clients.some((c) => !dead.has(c))) {
               queue.push({ id, retried: true });

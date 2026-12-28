@@ -2,8 +2,7 @@ import { prisma } from "../db.js";
 import { wsManager } from "../whatsapp.js";
 import { localDayKey, localTimeHHMM } from "../lib/time.js";
 import { notifyCampaign } from "../lib/campaignEvents.js";
-import { mediaExists, mediaPath } from "../lib/campaignMedia.js";
-import { MessageMedia } from "whatsapp-web.js";
+import { mediaExists, mediaMime, mediaPath } from "../lib/campaignMedia.js";
 import { logToSheet } from "../lib/sheetsLog.js";
 import { checkAccountSetting, getCheckClients, withTimeout } from "../lib/numberCheck.js";
 
@@ -29,39 +28,6 @@ function parseIds(value: unknown): string[] {
   return [];
 }
 
-let warnedMsgIdShape = false;
-
-/**
- * WhatsApp Web has been renaming `_serialized` to `$1` on ids, so the id of a
- * sent message can come in several shapes. Try each; as a last resort rebuild
- * the canonical "fromMe_remote_id" form from its parts.
- */
-function extractMsgId(msg: any): string | null {
-  try {
-    const id = msg?.id ?? msg?._data?.id;
-    if (typeof id === "string" && id) return id;
-    if (!id || typeof id !== "object") return null;
-    for (const key of ["_serialized", "$1"]) {
-      if (typeof id[key] === "string" && id[key]) return id[key];
-    }
-    const remote = id.remote;
-    const remoteStr =
-      typeof remote === "string"
-        ? remote
-        : remote?._serialized ?? remote?.$1 ?? (remote?.user && remote?.server ? `${remote.user}@${remote.server}` : null);
-    if (remoteStr && typeof id.id === "string" && typeof id.fromMe === "boolean") {
-      return `${id.fromMe}_${remoteStr}_${id.id}`;
-    }
-    if (!warnedMsgIdShape) {
-      warnedMsgIdShape = true;
-      console.warn(`[Scheduler] Unrecognised sent-message id shape, keys: ${Object.keys(id).join(",")}`);
-    }
-  } catch {
-    // never let id bookkeeping fail a send that already went out
-  }
-  return null;
-}
-
 interface SenderAccount {
   id: string;
   phone: string | null;
@@ -70,20 +36,10 @@ interface SenderAccount {
 }
 
 class CampaignScheduler {
-  /** Decoded photos keyed by stored file name (a replaced photo gets a new name). */
-  private mediaCache = new Map<string, any>();
-
-  private getMedia(campaign: any) {
-    const file: string = campaign.imageFile;
-    let media = this.mediaCache.get(file);
-    if (!media) {
-      const full = mediaPath(file);
-      if (!full) throw new Error("Invalid photo path");
-      media = MessageMedia.fromFilePath(full);
-      if (this.mediaCache.size >= 20) this.mediaCache.clear();
-      this.mediaCache.set(file, media);
-    }
-    return media;
+  private imageFor(campaign: any) {
+    const full = mediaPath(campaign.imageFile);
+    if (!full) throw new Error("Invalid photo path");
+    return { path: full, mime: mediaMime(campaign.imageFile) };
   }
 
   private timer: NodeJS.Timeout | null = null;
@@ -387,7 +343,7 @@ class CampaignScheduler {
         const checker = checkAccountSetting() ? (await getCheckClients())[0] : client;
         if (!checker) throw new Error(`check account ${checkAccountSetting()} unavailable, check skipped`);
         const digits = recipient.contact.phone.replace(/\D/g, "");
-        registered = await withTimeout(checker.isRegisteredUser(`${digits}@c.us`), 15000, "check timeout");
+        registered = await withTimeout(checker.isRegistered(digits), 15000, "check timeout");
       } catch (e: any) {
         // Проверка не удалась (таймаут/сбой) — не бракуем номер, пробуем отправить как раньше.
         console.warn(`[Scheduler] Registration check failed for ${recipient.contact.phone}: ${e?.message}`);
@@ -432,15 +388,15 @@ class CampaignScheduler {
     let sentSuccess = false;
     let errorMsg = "";
     let sentMsgId: string | null = null;
+    const sendStartedAt = Date.now();
 
     try {
       const formattedPhone = recipient.contact.phone.replace(/\D/g, "");
-      const whatsappId = `${formattedPhone}@c.us`;
-      const msg = campaign.imageFile
-        ? await client.sendMessage(whatsappId, this.getMedia(campaign), finalMessage ? { caption: finalMessage } : {})
-        : await client.sendMessage(whatsappId, finalMessage);
+      const sent = campaign.imageFile
+        ? await client.sendImage(formattedPhone, this.imageFor(campaign), finalMessage || undefined)
+        : await client.sendText(formattedPhone, finalMessage);
       sentSuccess = true;
-      sentMsgId = extractMsgId(msg);
+      sentMsgId = sent.id;
     } catch (err: any) {
       console.error(`[Scheduler] Send failed to ${recipient.contact.phone}:`, err.message);
       errorMsg = err.message || "Unknown error";
@@ -450,11 +406,14 @@ class CampaignScheduler {
     const minSec = campaign.minInterval || 60;
     const maxSec = campaign.maxInterval || 120;
     const randomDelaySeconds = Math.floor(Math.random() * (maxSec - minSec + 1)) + minSec;
+    // A Baileys send shows "typing…" for a few seconds first. That wait is part
+    // of the account's pause, not extra time on top of it.
+    const paceFrom = client.engine === "baileys" ? sendStartedAt : now.getTime();
 
     await prisma.account.update({
       where: { id: sender.id },
       data: {
-        nextAvailableAt: new Date(now.getTime() + randomDelaySeconds * 1000),
+        nextAvailableAt: new Date(paceFrom + randomDelaySeconds * 1000),
         ...(sentSuccess
           ? { todaySent: { increment: 1 }, totalSent: { increment: 1 }, todaySentDay: localDayKey(now) }
           : {})
