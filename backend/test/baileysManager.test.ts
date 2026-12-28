@@ -36,7 +36,7 @@ class FakeSock {
   checks: string[][] = [];
   sent: { jid: string; content: any }[] = [];
   presence: string[] = [];
-  constructor(public auth: { creds: { me?: { id: string; name?: string } } }) {
+  constructor(public auth: { creds: { me?: { id: string; name?: string }; account?: unknown; pairingCode?: string } }) {
     this.user = auth.creds.me;
   }
   end() {
@@ -44,6 +44,15 @@ class FakeSock {
   }
   async logout() {
     this.loggedOut = true;
+  }
+  pairingAsked: string[] = [];
+  async requestPairingCode(phone: string) {
+    this.pairingAsked.push(phone);
+    // The real library writes the number into the credentials right here, before anything is linked.
+    this.auth.creds.me = { id: `${phone}@s.whatsapp.net`, name: "~" };
+    this.auth.creds.pairingCode = "ABCD1234";
+    this.ev.emit("creds.update");
+    return "ABCD1234";
   }
   async onWhatsApp(...jids: string[]) {
     this.checks.push(jids);
@@ -63,6 +72,7 @@ class FakeSock {
   }
   scan(phone: string, name = "Менеджер") {
     this.auth.creds.me = { id: `${phone}:3@s.whatsapp.net`, name };
+    this.auth.creds.account = { signed: true };
     this.ev.emit("creds.update");
     this.ev.emit("connection.update", { isNewLogin: true });
     this.close(515);
@@ -360,6 +370,59 @@ test("logout: unlinks on the phone, wipes the session, reports it", async () => 
   assert.equal(saved?.status, "DISCONNECTED");
   assert.equal(saved?.phone, null);
   assert.ok(types(id).includes("unlinked"));
+});
+
+test("pairing code: only once a QR is offered, refused for a number that is already live, then links", async () => {
+  const owner = await link("77010000013");
+  const acc = await newProfile();
+  await manager.connect(acc.id);
+  const sock = last();
+  await assert.rejects(manager.requestPairingCode(acc.id, "77010000014"), /не готов/);
+  sock.qr();
+  await until(() => !!manager.getQr(acc.id), "QR shown");
+
+  await assert.rejects(manager.requestPairingCode(acc.id, "123"), /полностью/);
+  await assert.rejects(manager.requestPairingCode(acc.id, "+7 701 000 00 13"), /уже подключён/);
+  assert.deepEqual(sock.pairingAsked, [], "the phone of a live profile is never bothered");
+
+  const before = manager.getQrExpiresAt(acc.id)!;
+  await sleep(20);
+  const { code, expiresAt } = await manager.requestPairingCode(acc.id, "+7 (701) 000-00-14");
+  assert.equal(code, "ABCD1234");
+  assert.deepEqual(sock.pairingAsked, ["77010000014"]);
+  assert.ok(expiresAt > before, "typing a code restarts the window");
+  await assert.rejects(manager.requestPairingCode(acc.id, "77010000014"), /Подождите/);
+  assert.equal(manager.getClient(acc.id), undefined);
+  assert.equal(await manager.isLiveOwner(acc.id, "CONNECTING"), false, "a requested code is not a linked phone");
+
+  sock.scan("77010000014"); // the person typed the code: same path as a scan
+  await until(() => last() !== sock, "socket after 515");
+  last().open();
+  await until(statusIs(acc.id, "CONNECTED"), "CONNECTED");
+  assert.equal((await row(acc.id))?.phone, "77010000014");
+  await assert.rejects(manager.requestPairingCode(acc.id, "77010000014"), /не готов/);
+  assert.ok(manager.getClient(owner));
+});
+
+test("pairing code never entered: the attempt expires like a QR and the next login starts clean", async () => {
+  const acc = await newProfile();
+  await manager.connect(acc.id);
+  const sock = last();
+  sock.qr();
+  await until(() => !!manager.getQr(acc.id), "QR shown");
+  await manager.requestPairingCode(acc.id, "77010000015");
+  const n = socks.length;
+  sock.close(408, "QR refs attempts ended");
+  await until(statusIs(acc.id, "DISCONNECTED"), "DISCONNECTED");
+  await sleep(40);
+  assert.equal(socks.length, n, "not treated as a linked profile that should reconnect");
+  assert.ok(types(acc.id).includes("qr_expired"));
+  assert.equal((await row(acc.id))?.phone, null);
+  const creds = JSON.parse(fs.readFileSync(path.join(sessionDir(acc.id), "creds.json"), "utf8"));
+  assert.equal(creds.me.name, "~", "the half-finished pairing is still on disk");
+
+  await manager.connect(acc.id);
+  assert.equal(last().auth.creds.me, undefined, "a new attempt does not log in with a number that was never linked");
 });
 
 test("router: forwards by engine and loads without starting anything", async () => {

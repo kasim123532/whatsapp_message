@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { apiRequest } from "@/lib/api";
 import { Button } from "@/components/ui/button";
-import { Loader2, CheckCircle2, MessageCircle, RefreshCw, AlertTriangle } from "lucide-react";
+import { Input } from "@/components/ui/input";
+import { Loader2, CheckCircle2, MessageCircle, RefreshCw, AlertTriangle, Smartphone } from "lucide-react";
 
 interface AccountStatus {
   id: string;
@@ -13,6 +14,8 @@ interface AccountStatus {
   qrExpiresAt: number | null;
   running: boolean;
   linking?: boolean;
+  /** Baileys profiles can also be linked with a code typed on the phone. */
+  engine?: "wwebjs" | "baileys";
   /** The scanned number was already connected; this profile was dropped. */
   duplicate?: boolean;
   phoneTail?: string;
@@ -31,6 +34,12 @@ const ConnectAccount = () => {
   const [now, setNow] = useState(() => Date.now());
   const startedRef = useRef(false);
   const startedAtRef = useRef(0);
+  // Linking from the phone that opened this page: it cannot scan its own screen.
+  const [pairOpen, setPairOpen] = useState(false);
+  const [pairPhone, setPairPhone] = useState("");
+  const [pairCode, setPairCode] = useState<string | null>(null);
+  const [pairError, setPairError] = useState<string | null>(null);
+  const [pairBusy, setPairBusy] = useState(false);
 
   const poll = useCallback(async () => {
     if (!id) return null;
@@ -75,8 +84,28 @@ const ConnectAccount = () => {
     };
   }, [id, poll]);
 
+  const handlePairingCode = async () => {
+    if (!id || pairBusy) return;
+    setPairBusy(true);
+    setPairError(null);
+    try {
+      const res: { code: string } = await apiRequest(`/accounts/${id}/pairing-code`, {
+        method: "POST",
+        body: JSON.stringify({ phone: pairPhone })
+      });
+      setPairCode(res.code);
+      await poll();
+    } catch (err: any) {
+      setPairError(err.message || "Не удалось получить код");
+    } finally {
+      setPairBusy(false);
+    }
+  };
+
   const handleRefresh = async () => {
     if (!id) return;
+    setPairCode(null);
+    setPairError(null);
     setRefreshing(true);
     try {
       await apiRequest(`/accounts/${id}/refresh-qr`, { method: "POST" });
@@ -177,6 +206,60 @@ const ConnectAccount = () => {
               <p>2. Настройки &rarr; Связанные устройства &rarr; Привязка устройства.</p>
               <p>3. Наведите камеру на этот QR-код.</p>
             </div>
+
+            {data?.engine === "baileys" && !expired && !data.linking && (
+              <div className="rounded-lg border p-3 text-left space-y-2">
+                {!pairOpen ? (
+                  <button
+                    type="button"
+                    className="flex w-full items-center justify-center gap-2 text-sm font-medium text-primary"
+                    onClick={() => setPairOpen(true)}
+                  >
+                    <Smartphone className="h-4 w-4" />
+                    Открыли ссылку на этом же телефоне? Привязать без QR
+                  </button>
+                ) : pairCode ? (
+                  <>
+                    <p className="text-xs text-muted-foreground">Введите этот код в WhatsApp:</p>
+                    <p className="text-center font-mono text-2xl font-bold tracking-widest select-all">
+                      {pairCode.slice(0, 4)}-{pairCode.slice(4)}
+                    </p>
+                    <div className="text-xs text-muted-foreground space-y-1">
+                      <p>1. WhatsApp &rarr; Настройки &rarr; Связанные устройства &rarr; Привязка устройства.</p>
+                      <p>2. Внизу нажмите «Привязать по номеру телефона».</p>
+                      <p>3. Введите код. Эту страницу не закрывайте.</p>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <label htmlFor="pair-phone" className="text-xs text-muted-foreground">
+                      Номер WhatsApp, который подключаете (с кодом страны)
+                    </label>
+                    <div className="flex gap-2">
+                      <Input
+                        id="pair-phone"
+                        type="tel"
+                        inputMode="tel"
+                        autoComplete="tel"
+                        placeholder="+7 701 123 45 67"
+                        value={pairPhone}
+                        onChange={(e) => setPairPhone(e.target.value)}
+                        onKeyDown={(e) => e.key === "Enter" && handlePairingCode()}
+                      />
+                      <Button
+                        size="sm"
+                        className="shrink-0"
+                        onClick={handlePairingCode}
+                        disabled={pairBusy || !data.qr || pairPhone.replace(/\D/g, "").length < 8}
+                      >
+                        {pairBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Получить код"}
+                      </Button>
+                    </div>
+                  </>
+                )}
+                {pairError && <p className="text-xs text-destructive">{pairError}</p>}
+              </div>
+            )}
           </>
         )}
       </div>

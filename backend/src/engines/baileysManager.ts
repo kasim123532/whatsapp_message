@@ -4,7 +4,7 @@ import qrcode from "qrcode";
 import { prisma } from "../db.js";
 import { parseProxy } from "../lib/proxy.js";
 import { BaileysClient, phoneOfJid } from "./baileysClient.js";
-import { Close, loadBaileys, type AuthHandle, type BaileysLib, type ConnectionUpdate, type Sock } from "./baileysLib.js";
+import { Close, isLinked, loadBaileys, type AuthHandle, type BaileysLib, type ConnectionUpdate, type Sock } from "./baileysLib.js";
 import {
   DUPLICATE_MEMORY_MS,
   LINKING_TIMEOUT_MS,
@@ -40,6 +40,20 @@ const RESUME_STAGGER_MS = Number(process.env.BAILEYS_RESUME_STAGGER_MS) || 2000;
 /** How long to wait for a socket to close before moving on. */
 const END_TIMEOUT_MS = 5000;
 
+/** Pairing codes one login attempt may ask for, and the pause between two requests. */
+const PAIRING_MAX_REQUESTS = 5;
+const PAIRING_MIN_GAP_MS = 15_000;
+
+/** A refusal the person at the link can do something about; `status` is the HTTP code to answer with. */
+export class PairingError extends Error {
+  constructor(
+    message: string,
+    readonly status = 409
+  ) {
+    super(message);
+  }
+}
+
 const RECONNECTING_ERROR = "Нет связи с WhatsApp — идёт переподключение";
 
 interface Session {
@@ -63,6 +77,8 @@ interface Session {
   reconnectTimer: NodeJS.Timeout | null;
   /** The profile is shown as offline in the dashboard until it reconnects. */
   warned: boolean;
+  pairingRequests: number;
+  lastPairingAt: number;
   savedName: string | null;
   client: BaileysClient;
 }
@@ -226,10 +242,20 @@ export class BaileysManager {
         if (!proxy) throw new Error(`Не удалось разобрать прокси: ${account.proxy}`);
         agent = await lib.proxyAgent(proxy);
       }
-      const auth = await lib.authState(this.sessionDir(id));
+      let auth = await lib.authState(this.sessionDir(id));
       if (gen !== this.currentGen(id)) return; // stopped while loading
 
-      if (mode === "resume" && !auth.state.creds.me) {
+      // An abandoned pairing-code attempt leaves a number in the credentials
+      // that WhatsApp never accepted. Logging in with those only fails, so a
+      // new attempt starts clean.
+      if (mode === "manual" && auth.state.creds.me && !isLinked(auth)) {
+        console.log(`[Baileys] Dropping half-finished pairing of ${id}.`);
+        this.removeSession(id);
+        auth = await lib.authState(this.sessionDir(id));
+        if (gen !== this.currentGen(id)) return;
+      }
+
+      if (mode === "resume" && !isLinked(auth)) {
         await this.sessionLost(id, gen);
         return;
       }
@@ -251,15 +277,17 @@ export class BaileysManager {
         reconnects: 0,
         reconnectTimer: null,
         warned: false,
+        pairingRequests: 0,
+        lastPairingAt: 0,
         savedName: account.name,
         client: new BaileysClient({
           current: () => (session.open ? session.sock : null),
-          ownId: () => session.sock?.user?.id ?? session.auth.state.creds.me?.id
+          ownId: () => session.sock?.user?.id ?? (isLinked(session.auth) ? session.auth.state.creds.me?.id : undefined)
         })
       };
       this.sessions.set(id, session);
       // Only a profile that still has to be scanned is on the QR clock.
-      if (!auth.state.creds.me) this.armDeadline(id, gen);
+      if (!isLinked(auth)) this.armDeadline(id, gen);
       this.openSocket(session);
     } catch (err) {
       if (gen !== this.currentGen(id)) return;
@@ -336,6 +364,47 @@ export class BaileysManager {
     }
   }
 
+  /**
+   * Link without a camera: WhatsApp shows a prompt on the phone that owns
+   * `phone`, and the person types the returned code there. For someone who
+   * opened the invite link on the very phone they are linking. The login then
+   * continues exactly like a scan (linking, 515, open).
+   */
+  async requestPairingCode(id: string, phone: string): Promise<{ code: string; expiresAt: number }> {
+    const digits = phone.replace(/\D/g, "");
+    if (digits.length < 8 || digits.length > 15) throw new PairingError("Введите номер полностью, с кодом страны", 400);
+    const session = this.sessions.get(id);
+    // WhatsApp only accepts the request once the socket has been offered a QR.
+    if (!session || !session.sock || !session.qrShown || session.linking || isLinked(session.auth)) {
+      throw new PairingError("Код пока не готов — дождитесь QR-кода или обновите его");
+    }
+    const now = Date.now();
+    if (session.pairingRequests >= PAIRING_MAX_REQUESTS) {
+      throw new PairingError("Слишком много попыток — обновите код и попробуйте снова", 429);
+    }
+    if (now - session.lastPairingAt < PAIRING_MIN_GAP_MS) {
+      throw new PairingError("Подождите несколько секунд перед новым кодом", 429);
+    }
+    // Same rule as for a scan, but before the phone is bothered at all.
+    const owner = await prisma.account.findUnique({ where: { phone: digits } });
+    if (owner && owner.id !== id && (await this.host.isLiveOwner(owner.id, owner.status))) {
+      throw new PairingError("Этот номер уже подключён — привязывать его повторно не нужно");
+    }
+    if (this.sessions.get(id) !== session || !session.sock) {
+      throw new PairingError("Код пока не готов — дождитесь QR-кода или обновите его");
+    }
+    session.pairingRequests++;
+    session.lastPairingAt = now;
+    const code = await session.sock.requestPairingCode(digits);
+    // Typing a code takes longer than pointing a camera: restart the window.
+    const expiresAt = Date.now() + QR_WINDOW_MS;
+    const qr = this.qrs.get(id);
+    if (qr) this.qrs.set(id, { ...qr, expiresAt });
+    this.armDeadline(id, session.gen);
+    console.log(`[Baileys] Pairing code issued for ${id} (+…${digits.slice(-4)})`);
+    return { code, expiresAt };
+  }
+
   private markLinking(session: Session) {
     const { id, gen } = session;
     if (session.linking || session.ready) return;
@@ -371,7 +440,8 @@ export class BaileysManager {
 
     const me = session.sock?.user ?? session.auth.state.creds.me;
     const realPhone = phoneOfJid(me?.id);
-    const connectedName = me?.name || (me as { notify?: string } | undefined)?.notify || session.savedName || "WhatsApp Account";
+    const pushName = me?.name && me.name !== "~" ? me.name : undefined;
+    const connectedName = pushName || (me as { notify?: string } | undefined)?.notify || session.savedName || "WhatsApp Account";
     console.log(`[Baileys] ${id} is connected${realPhone ? ` as +${realPhone}` : ""}`);
 
     try {
@@ -418,7 +488,7 @@ export class BaileysManager {
   /** The profile name arrives from the phone a little after the first link. */
   private async syncName(session: Session) {
     const name = session.auth.state.creds.me?.name;
-    if (!name || name === session.savedName || !session.open) return;
+    if (!name || name === "~" || name === session.savedName || !session.open) return;
     session.savedName = name;
     await prisma.account
       .updateMany({ where: { id: session.id }, data: { name } })
@@ -431,7 +501,7 @@ export class BaileysManager {
     session.open = false;
     const code = closeCode(error);
     const text = closeText(error);
-    const linked = !!session.auth.state.creds.me;
+    const linked = isLinked(session.auth);
     console.log(`[Baileys] ${id} closed: ${code ?? "?"} ${text}`);
 
     if (code === Close.restartRequired) {
@@ -601,7 +671,7 @@ export class BaileysManager {
     for (let attempt = 0; attempt < 3; attempt++) {
       const session = this.sessions.get(id);
       if (!session || this.deadSessions.has(id) || this.unlinkSuspects.has(id)) return false;
-      if (!session.auth.state.creds.me || this.qrs.has(id)) return false;
+      if (!isLinked(session.auth) || this.qrs.has(id)) return false;
       if (session.open) return true;
       if (attempt < 2) await sleep(4000);
     }

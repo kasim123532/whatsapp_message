@@ -15,7 +15,12 @@ Status (2026-12-28):
   - Memory: the whole backend process with one linked Baileys account is 129 MB RSS (87 MB by the container's own count), against about 630 MB and more for one Chromium account.
   - Still untested: scanning a QR into the new manager, unlink from the phone, several linked sockets in one process, SOCKS, media through a proxy.
   - **Mistake to know about:** the number `77000000013`, used as a "does not exist" example, is a real WhatsApp account and received the text test message. Use numbers with an impossible length for negative tests.
-- Phases 4-7 not started.
+- **Phase 4 code written (2026-12-28), not deployed, not committed.** `ENGINE_AVAILABLE.baileys = true`; engine badge on the Accounts page and in the QR dialog; a Baileys profile that stays connected while reconnecting now shows its message in the table; pairing code on `/connect/:id` ("Привязать без QR": phone in, 8-character code out) through the public `POST /api/accounts/:id/pairing-code`.
+  - Pairing-code rules: Baileys profiles only, only after a QR has been offered, at most 5 codes per login attempt and 15 s apart, refused when the number already belongs to a live profile, and a code restarts the 3-minute window.
+  - Tested in a throwaway container: the switch turns on, the invite link creates a Baileys profile, WhatsApp returned a real 8-character code for the spare number, a second request at once gets 429, an unused code expires like a QR, and "обновить код" then gives a fresh QR. 15 lifecycle tests pass. The frontend builds; the new form has not been opened in a browser.
+  - **Found on the way:** requesting a pairing code writes the phone number into `creds.me` (name `~`) before anything is linked, and `creds.registered` is only ever set by the pairing-code flow, never by a QR link. "Linked" is therefore `creds.me` **and** `creds.account` (`isLinked()` in `engines/baileysLib.ts`). A login attempt that finds a half-finished pairing on disk wipes it first.
+  - Not tested: entering the code on a phone, and the whole flow on a phone screen.
+- Phases 5-7 not started.
 
 Facts about Baileys come from knowledge plus `npm view` on 2026-12-19: `@whiskeysockets/baileys` latest `7.2.4` (published 2026-12-17), `legacy` tag `6.7.24`, `engines.node >= 20`. Confirmed in the 7.2.4 typings: the `DisconnectReason` codes, `requestPairingCode(phone)`, and the `agent`/`fetchAgent` options. Anything else marked **verify** must be confirmed against the 7.2.4 typings in the Phase 1 spike before code depends on it.
 

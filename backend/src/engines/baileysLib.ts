@@ -43,6 +43,8 @@ export interface Sock {
   user?: { id: string; name?: string; notify?: string };
   end(error: Error | undefined): Promise<void> | void;
   logout(): Promise<void>;
+  /** Link by typing a code on the phone instead of scanning. Returns the 8-character code. */
+  requestPairingCode(phone: string): Promise<string>;
   onWhatsApp(...jids: string[]): Promise<{ jid: string; exists: boolean }[] | undefined>;
   sendMessage(jid: string, content: Record<string, unknown>): Promise<SentMessage | undefined>;
   presenceSubscribe(jid: string): Promise<void>;
@@ -50,8 +52,24 @@ export interface Sock {
 }
 
 export interface AuthHandle {
-  state: { creds: { me?: { id: string; name?: string } } };
+  state: {
+    creds: {
+      /**
+       * Set by a successful link, but also as soon as a pairing code is
+       * requested (with the name "~"), so on its own it does not mean "linked".
+       */
+      me?: { id: string; name?: string };
+      /** The signed device identity. Present only after WhatsApp accepted the link. */
+      account?: unknown;
+    };
+  };
   saveCreds(): Promise<void>;
+}
+
+/** True once a phone has really been linked: a pending pairing code does not count. */
+export function isLinked(auth: AuthHandle): boolean {
+  const { me, account } = auth.state.creds;
+  return !!me?.id && !!account;
 }
 
 export interface SocketOptions {

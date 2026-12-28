@@ -1,10 +1,10 @@
 import { prisma } from "./db.js";
-import { baileysManager } from "./engines/baileysManager.js";
+import { baileysManager, PairingError } from "./engines/baileysManager.js";
 import { whatsappEvents, type EngineHost } from "./engines/shared.js";
 import type { WaClient } from "./engines/types.js";
 import { wwebjsManager } from "./engines/wwebjsManager.js";
 
-export { whatsappEvents };
+export { whatsappEvents, PairingError };
 
 type PendingLike = Parameters<typeof wwebjsManager.pendingDeadline>[0];
 
@@ -89,6 +89,14 @@ class EngineRouter implements EngineHost {
     await (await this.managerFor(id)).deleteAccount(id);
     // A profile leaves nothing behind, whichever engine it ever ran on.
     this.removeSession(id);
+  }
+
+  /** Pairing code for linking from the phone itself. Baileys profiles only. */
+  async requestPairingCode(id: string, phone: string): Promise<{ code: string; expiresAt: number }> {
+    if ((await this.managerFor(id)) !== baileysManager) {
+      throw new PairingError("Для этого профиля доступен только QR-код");
+    }
+    return baileysManager.requestPairingCode(id, phone);
   }
 
   sweepPending(): Promise<number> {

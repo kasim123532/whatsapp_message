@@ -6,13 +6,14 @@ export type Engine = "wwebjs" | "baileys";
 export const DEFAULT_ENGINE: Engine = "wwebjs";
 
 /**
- * Which engines this build can actually run. "baileys" stays false until the
- * Baileys session manager exists (Phase 3-4 of docs/BAILEYS_PLAN.md); flipping
- * it to true is what unlocks the switch on the /settings page.
+ * Which engines this build can actually run. `baileys: true` is what unlocks
+ * the switch on the /settings page (Phase 4 of docs/BAILEYS_PLAN.md); set it
+ * back to false to stop new sessions from being created on Baileys. Sessions
+ * that already run on it keep working either way.
  */
 export const ENGINE_AVAILABLE: Record<Engine, boolean> = {
   wwebjs: true,
-  baileys: false
+  baileys: true
 };
 
 export const NEW_SESSION_ENGINE_KEY = "newSessionEngine";

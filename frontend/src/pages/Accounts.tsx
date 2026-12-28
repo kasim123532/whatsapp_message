@@ -539,15 +539,26 @@ const Accounts = () => {
                           {pending ? <QrCode className="h-4 w-4" /> : avatarInitials(p)}
                         </div>
                         <div className="min-w-0">
-                          <div className="truncate text-sm font-medium">
-                            {p.phone ? `+${p.phone}` : p.name || "Новый профиль"}
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-sm font-medium">
+                              {p.phone ? `+${p.phone}` : p.name || "Новый профиль"}
+                            </span>
+                            {p.engine === "baileys" && (
+                              <Badge
+                                variant="outline"
+                                className="shrink-0 px-1.5 py-0 text-[10px] font-normal text-muted-foreground"
+                                title="Сессия работает на Baileys, без браузера"
+                              >
+                                Baileys
+                              </Badge>
+                            )}
                           </div>
                           <div className="truncate text-xs text-muted-foreground">
                             {p.phone
                               ? p.name || "Без названия"
                               : "Номер появится после сканирования"}
                           </div>
-                          {p.lastError && p.status !== "CONNECTED" && !pending && (
+                          {p.lastError && (p.status !== "CONNECTED" || p.engine === "baileys") && !pending && (
                             <div className="mt-0.5 flex items-center gap-1 text-xs text-destructive">
                               <AlertTriangle className="h-3 w-3 shrink-0" />
                               <span className="truncate">{p.lastError}</span>

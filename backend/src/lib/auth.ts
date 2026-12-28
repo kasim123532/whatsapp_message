@@ -66,12 +66,12 @@ function bearer(req: Request): string | undefined {
 
 /**
  * Endpoints that the shareable /connect/:id page needs. It is opened by
- * someone who has no password, so exactly these three stay public; the
+ * someone who has no password, so exactly these four stay public; the
  * unguessable profile id in the link is what protects them.
  */
 function isPublic(req: Request): boolean {
   if (req.method === "GET" && /^\/accounts\/[^/]+\/status$/.test(req.path)) return true;
-  if (req.method === "POST" && /^\/accounts\/[^/]+\/(connect|refresh-qr)$/.test(req.path)) return true;
+  if (req.method === "POST" && /^\/accounts\/[^/]+\/(connect|refresh-qr|pairing-code)$/.test(req.path)) return true;
   return false;
 }
 

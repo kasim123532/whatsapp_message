@@ -138,7 +138,12 @@ export function QrDialog({ open, onOpenChange, profile }: QrDialogProps) {
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="max-w-sm">
         <DialogHeader>
-          <DialogTitle>Авторизовать WhatsApp</DialogTitle>
+          <DialogTitle className="flex items-center gap-2">
+            Авторизовать WhatsApp
+            {profile?.engine === "baileys" && (
+              <span className="rounded border px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground">Baileys</span>
+            )}
+          </DialogTitle>
           <DialogDescription>
             {connected
               ? "Профиль подключен."

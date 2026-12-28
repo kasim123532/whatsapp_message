@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from "express";
 import type { Account } from "@prisma/client";
 import { prisma } from "../db.js";
-import { wsManager, whatsappEvents } from "../whatsapp.js";
+import { wsManager, whatsappEvents, PairingError } from "../whatsapp.js";
 import { parseProxy } from "../lib/proxy.js";
 import { getNewSessionEngine } from "../lib/engines.js";
 
@@ -45,6 +45,8 @@ function statusPayload(account: Account) {
     phone: account.phone,
     name: account.name,
     status: account.status,
+    // Baileys profiles can also be linked with a code typed on the phone.
+    engine: account.engine,
     qr: wsManager.getQr(account.id) || null,
     qrExpiresAt: wsManager.getQrExpiresAt(account.id) || null,
     running: wsManager.isRunning(account.id),
@@ -440,6 +442,23 @@ router.post(
     const { id } = req.params;
     const pendingExpiresAt = await wsManager.cancelConnect(id);
     res.json({ message: "Connection cancelled", pendingExpiresAt });
+  })
+);
+
+// POST pairing code — public, for the /connect/:id page opened on the phone
+// that is being linked (it cannot scan its own screen). Baileys profiles only.
+router.post(
+  "/:id/pairing-code",
+  handle(async (req, res) => {
+    const { id } = req.params;
+    const phone = typeof req.body?.phone === "string" ? req.body.phone : "";
+    try {
+      res.json(await wsManager.requestPairingCode(id, phone));
+    } catch (err) {
+      if (err instanceof PairingError) return res.status(err.status).json({ error: err.message });
+      console.error(`[accounts] pairing code failed for ${id}:`, err);
+      res.status(502).json({ error: "WhatsApp не выдал код — обновите QR и попробуйте ещё раз" });
+    }
   })
 );
 
