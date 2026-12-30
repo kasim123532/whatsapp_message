@@ -431,3 +431,52 @@ test("router: forwards by engine and loads without starting anything", async () 
   assert.equal(wsManager.isRunning("nobody"), false);
   assert.equal(await wsManager.isLiveOwner("nobody", "CONNECTED"), false);
 });
+
+test("engine switch: the row keeps its number and counters, both session folders go, no unlink alert", async () => {
+  const { wsManager } = await import("../src/whatsapp.js");
+  const acc = await prisma.account.create({
+    data: { engine: "wwebjs", phone: "77010000016", isDraft: false, totalSent: 41, todaySent: 7, dailyLimit: 30 } as any
+  });
+  const oldDir = path.join(tmp, "sessions", `session-${acc.id}`);
+  fs.mkdirSync(oldDir, { recursive: true });
+
+  // The session is down, so nothing can be unlinked on the phone.
+  assert.deepEqual(await wsManager.switchEngine(acc.id, "baileys"), { unlinked: false });
+  let saved = await row(acc.id);
+  assert.equal(saved?.engine, "baileys");
+  assert.equal(saved?.status, "DISCONNECTED");
+  assert.equal(saved?.phone, "77010000016");
+  assert.deepEqual([saved?.totalSent, saved?.todaySent, saved?.dailyLimit], [41, 7, 30]);
+  assert.equal(fs.existsSync(oldDir), false);
+  assert.equal(types(acc.id).includes("unlinked"), false);
+
+  // And back: the rollback of Phase 6.
+  fs.mkdirSync(sessionDir(acc.id), { recursive: true });
+  await wsManager.switchEngine(acc.id, "wwebjs");
+  saved = await row(acc.id);
+  assert.equal(saved?.engine, "wwebjs");
+  assert.equal(saved?.phone, "77010000016");
+  assert.equal(fs.existsSync(sessionDir(acc.id)), false);
+});
+
+test("logout for an engine switch: device unlinked on the phone, number stays on the row, no alert", async () => {
+  const id = await link("77010000017");
+  const sock = last();
+  await manager.logout(id, true);
+  assert.equal(sock.loggedOut, true);
+  assert.equal(fs.existsSync(sessionDir(id)), false);
+  assert.equal((await row(id))?.phone, "77010000017");
+  assert.equal(types(id).includes("unlinked"), false);
+
+  // The next login is a fresh QR, and the same number links back onto the same row.
+  await manager.connect(id);
+  assert.equal(last().auth.creds.me, undefined);
+  last().qr();
+  await until(() => !!manager.getQr(id), "QR shown");
+  const first = last();
+  first.scan("77010000017");
+  await until(() => last() !== first, "new socket after 515");
+  last().open();
+  await until(statusIs(id, "CONNECTED"), "CONNECTED");
+  assert.equal((await prisma.account.count()), 1, "the row was not treated as a duplicate of itself");
+});

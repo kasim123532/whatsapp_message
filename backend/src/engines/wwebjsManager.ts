@@ -109,6 +109,11 @@ export class WhatsAppManager {
   }
 
   private clients: Map<string, Client> = new Map();
+
+  /** Browsers currently open, for the memory line on /settings. */
+  liveCount(): number {
+    return this.clients.size;
+  }
   private qrs: Map<string, QrState> = new Map();
   private deadlines: Map<string, NodeJS.Timeout> = new Map();
   private janitor: NodeJS.Timeout | null = null;
@@ -699,8 +704,12 @@ export class WhatsAppManager {
     }
   }
 
-  /** Unlinks the device on the phone's side and wipes the local session. */
-  async logout(id: string): Promise<void> {
+  /**
+   * Unlinks the device on the phone's side and wipes the local session.
+   * `keepRow` is for moving the profile to the other engine: the number stays
+   * on the row (it is about to be linked again) and no unlink alert goes out.
+   */
+  async logout(id: string, keepRow = false): Promise<void> {
     console.log(`[WhatsApp] Logging out ${id}...`);
     this.nextGen(id);
     this.pending.delete(id);
@@ -729,10 +738,10 @@ export class WhatsAppManager {
 
     await prisma.account.updateMany({
       where: { id },
-      data: { status: "DISCONNECTED", phone: null, lastError: null }
+      data: { status: "DISCONNECTED", lastError: null, ...(keepRow ? {} : { phone: null }) }
     });
     this.emitStatus(id, "DISCONNECTED");
-    if (account?.phone) {
+    if (account?.phone && !keepRow) {
       whatsappEvents.emit("unlinked", {
         id,
         phone: account.phone,

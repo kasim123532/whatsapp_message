@@ -7,6 +7,8 @@ import {
   setNewSessionEngine,
   type Engine
 } from "../lib/engines.js";
+import { readMemory } from "../lib/memory.js";
+import { wsManager } from "../whatsapp.js";
 
 const router = Router();
 
@@ -19,7 +21,14 @@ async function payload() {
   for (const row of grouped) {
     if (isEngine(row.engine)) sessions[row.engine] = row._count._all;
   }
-  return { newSessionEngine, available: ENGINE_AVAILABLE, sessions };
+  // `sessions` counts profiles; `live` counts the ones held in memory right now.
+  return {
+    newSessionEngine,
+    available: ENGINE_AVAILABLE,
+    sessions,
+    live: wsManager.liveCounts(),
+    memory: readMemory()
+  };
 }
 
 router.get("/", async (_req, res) => {

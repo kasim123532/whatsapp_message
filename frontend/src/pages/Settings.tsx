@@ -13,6 +13,9 @@ interface SettingsData {
   newSessionEngine: Engine;
   available: Record<Engine, boolean>;
   sessions: Record<Engine, number>;
+  /** Sessions held in memory right now. */
+  live?: Record<Engine, number>;
+  memory?: { serverMb: number; browsersMb: number | null };
 }
 
 const Settings = () => {
@@ -20,7 +23,8 @@ const Settings = () => {
 
   const { data, isLoading, isError } = useQuery<SettingsData>({
     queryKey: ["settings"],
-    queryFn: () => apiRequest("/settings")
+    queryFn: () => apiRequest("/settings"),
+    refetchInterval: 30000 // the memory line is a live reading
   });
 
   const engineMutation = useMutation({
@@ -92,6 +96,23 @@ const Settings = () => {
                   <Badge variant="secondary">whatsapp-web.js: {data.sessions.wwebjs} сесс.</Badge>
                   <Badge variant="secondary">Baileys: {data.sessions.baileys} сесс.</Badge>
                 </div>
+
+                {data.memory && data.live && (
+                  <div className="space-y-1 rounded-md border p-3 text-xs text-muted-foreground">
+                    <div className="font-semibold text-foreground">Память сейчас</div>
+                    <div>
+                      Браузеры whatsapp-web.js:{" "}
+                      {data.memory.browsersMb === null ? "нет данных" : `${data.memory.browsersMb} МБ`}, запущено
+                      сессий: {data.live.wwebjs}
+                      {data.live.wwebjs > 0 && data.memory.browsersMb
+                        ? ` (≈${Math.round(data.memory.browsersMb / data.live.wwebjs)} МБ на сессию)`
+                        : ""}
+                    </div>
+                    <div>
+                      Сервер и все сессии Baileys: {data.memory.serverMb} МБ, запущено сессий: {data.live.baileys}
+                    </div>
+                  </div>
+                )}
               </>
             )}
           </CardContent>

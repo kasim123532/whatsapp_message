@@ -1,5 +1,11 @@
 # Plan: adding Baileys and moving sessions to it
 
+Status (2026-12-30):
+- **Live now:** Phases 0-4 are deployed (backend and frontend rebuilt 2026-12-28 17:22 CET from commit `939a4d5`) and committed. "Новые сессии на Baileys" was switched on in `/settings` on 2026-12-28. No Baileys profile exists yet: the three remaining profiles are all `wwebjs`, and all three were stopped from the dashboard on 2026-12-30. Since the deploy the wwebjs side ran normally after the refactor (5 profiles resumed, a campaign sent for two days, one unlink was detected and reported), which is the Phase 2 acceptance run in practice.
+- **Phase 5 (code part) and Phase 6 action written and deployed 2026-12-30.** See "Phases 5 and 6 as built". Next: move the first profile (the pilot).
+
+Older entries below are kept as written at the time; where they say "not deployed" or "not committed", the line above replaces them.
+
 Status (2026-12-28):
 - **Phase 0 done** (settings page, `Account.engine`, `Setting` table, engine registry with Baileys switched off).
 - **Phase 1 spike mostly done**, see section 2b. Still open: proxy, several sockets in one process, unlink from the phone.
@@ -20,7 +26,7 @@ Status (2026-12-28):
   - Tested in a throwaway container: the switch turns on, the invite link creates a Baileys profile, WhatsApp returned a real 8-character code for the spare number, a second request at once gets 429, an unused code expires like a QR, and "обновить код" then gives a fresh QR. 15 lifecycle tests pass. The frontend builds; the new form has not been opened in a browser.
   - **Found on the way:** requesting a pairing code writes the phone number into `creds.me` (name `~`) before anything is linked, and `creds.registered` is only ever set by the pairing-code flow, never by a QR link. "Linked" is therefore `creds.me` **and** `creds.account` (`isLinked()` in `engines/baileysLib.ts`). A login attempt that finds a half-finished pairing on disk wipes it first.
   - Not tested: entering the code on a phone, and the whole flow on a phone screen.
-- Phases 5-7 not started.
+- Phase 7 not started.
 
 Facts about Baileys come from knowledge plus `npm view` on 2026-12-19: `@whiskeysockets/baileys` latest `7.2.4` (published 2026-12-17), `legacy` tag `6.7.24`, `engines.node >= 20`. Confirmed in the 7.2.4 typings: the `DisconnectReason` codes, `requestPairingCode(phone)`, and the `agent`/`fetchAgent` options. Anything else marked **verify** must be confirmed against the 7.2.4 typings in the Phase 1 spike before code depends on it.
 
@@ -263,6 +269,28 @@ Behavior worth knowing:
   4. Keep at least one wwebjs account until Phase 7 as the fallback.
 - **Rollback per account:** the same action in reverse ("Вернуть на whatsapp-web.js"), with another rescan.
 
+#### Phases 5 and 6 as built (2026-12-30)
+
+**Engine switch.** `POST /api/accounts/:id/engine {engine}` (dashboard password required) and, on the Accounts page, "Перевести на Baileys" / "Вернуть на whatsapp-web.js" in the row menu with a confirmation. `wsManager.switchEngine()` logs the profile out on its current engine, removes the session folders of both engines, and sets `engine` and `status = DISCONNECTED`. The operator then presses "Войти" and the phone is scanned once (QR or pairing code).
+
+- The row keeps its **number**, counters, daily limit, pacing and campaigns. The number stays so the operator can see which phone to scan; `logout(id, keepRow = true)` is the only new manager code.
+- No "номер отвязан" WhatsApp alert is sent for a switch.
+- **A stopped session cannot be unlinked on the phone.** If the profile is not connected at the moment of the switch, only the local session is wiped and the old entry stays in the phone's "Связанные устройства" until removed by hand (the dashboard says so). To unlink cleanly, press "Войти" first and switch while it is connected.
+- Refused for a profile with no number (delete it and create a new one instead) and for the engine it already runs on.
+- Until the number is scanned again the profile sends nothing; campaigns that use it simply skip it.
+
+**Memory line.** `/settings` shows, refreshed every 30 s: memory of all Chromium processes (proportional, from `/proc/<pid>/smaps_rollup`) with the number of open browsers, and the memory of the Node process (server plus every Baileys socket) with the number of sockets. `GET /api/settings` returns the same as `live` and `memory`.
+
+**Tested:** 17 lifecycle tests (two new: the switch through the router in both directions, and a switch followed by a re-link onto the same row). In a throwaway container: a wwebjs profile showing a QR was switched (browser gone, folder gone, number kept), got a Baileys QR in 3 s, and was switched back; the four refusals return 400/404. Measured there: one Chromium on the QR screen 665 MB; the server alone 110 MB, 150 MB with the first Baileys socket (that includes loading the library once).
+**Not tested:** a switch of a really linked number, and the new menu item and dialog in a browser.
+
+**First migration, step by step** (this is the Phase 5 pilot):
+1. Pick the profile (decision 5).
+2. "Войти" on it so it is connected, then "Перевести на Baileys" and confirm.
+3. "Войти" again, scan the QR with that phone (or use "Привязать без QR" on its `/connect/:id` link).
+4. Check that the row shows `CONNECTED` with the Baileys badge and the same counters, send a small campaign to own numbers, and read the memory line.
+5. Watch it for a week next to a wwebjs profile with the same volume before moving the next one.
+
 ### Phase 7: Remove the browser (0.5 day, only after about 2 stable weeks on 100% Baileys)
 - Delete the wwebjs manager, adapter, `scripts/patch-wwebjs.cjs`, `.wwebjs_cache`, `PINNED_WEB_VERSION`.
 - Remove `chromium` and the font packages from the backend Dockerfile (image shrinks by several hundred MB), remove `whatsapp-web.js` and Puppeteer from `package.json`.
@@ -323,7 +351,8 @@ Answered on 2026-12-19:
 
 Still open:
 
-5. **Pilot accounts.** Which one or two accounts are the least costly to lose or re-scan? Not needed until Phase 5.
+5. **Pilot accounts.** Which one or two accounts are the least costly to lose or re-scan? Needed now: it is the first step after the deploy.
+6. **What "unplanned disconnect" means** in the success criteria (section 2b): short self-healing closes happen about 3 times a day, so the target only makes sense as "needed a human".
 
 ---
 

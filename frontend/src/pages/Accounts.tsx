@@ -24,7 +24,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { QrDialog } from "@/components/QrDialog";
 import {
-  AlertTriangle, Loader2, LogOut, MoreHorizontal, Pencil, Plus, QrCode, Send,
+  AlertTriangle, ArrowLeftRight, Loader2, LogOut, MoreHorizontal, Pencil, Plus, QrCode, Send,
   ShieldAlert, Sliders, Trash2, Wifi, WifiOff,
 } from "lucide-react";
 import { motion } from "framer-motion";
@@ -74,6 +74,8 @@ const Accounts = () => {
   const [qrDialogOpen, setQrDialogOpen] = useState(false);
   const [activeQrId, setActiveQrId] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<string[] | null>(null);
+  // Profile about to be moved to the other engine (needs one new QR scan).
+  const [switchId, setSwitchId] = useState<string | null>(null);
 
   const [newName, setNewName] = useState("");
   const [newProxy, setNewProxy] = useState(NO_PROXY);
@@ -213,6 +215,27 @@ const Accounts = () => {
     }
   });
 
+  const engineMutation = useMutation({
+    mutationFn: ({ id, engine }: { id: string; engine: "wwebjs" | "baileys" }) =>
+      apiRequest(`/accounts/${id}/engine`, { method: "POST", body: JSON.stringify({ engine }) }),
+    onSuccess: (updated: WhatsAppProfile & { unlinked?: boolean }) => {
+      const name = updated.engine === "baileys" ? "Baileys" : "whatsapp-web.js";
+      toast.success(`Профиль переведён на ${name}. Нажмите «Войти» и отсканируйте QR`);
+      if (!updated.unlinked) {
+        toast.info(
+          "Сессия была остановлена, поэтому старое устройство осталось в списке «Связанные устройства» на телефоне. Удалите его там вручную.",
+          { duration: 12000 }
+        );
+      }
+    },
+    onError: (err: any) => toast.error(err.message || "Не удалось сменить движок"),
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ["accounts"] });
+      queryClient.invalidateQueries({ queryKey: ["settings"] });
+      setSwitchId(null);
+    }
+  });
+
   const limitMutation = useMutation({
     mutationFn: (data: { ids: string[]; limit: number }) =>
       apiRequest("/accounts/limit", {
@@ -325,6 +348,9 @@ const Accounts = () => {
     const values = proxies.map((p) => p.value);
     return current && !values.includes(current) ? [current, ...values] : values;
   };
+
+  const switchTarget = profiles.find((p) => p.id === switchId) ?? null;
+  const switchTo: "wwebjs" | "baileys" = switchTarget?.engine === "baileys" ? "wwebjs" : "baileys";
 
   const deleteTargets = pendingDelete
     ? rows.filter((p) => pendingDelete.includes(p.id))
@@ -654,6 +680,12 @@ const Accounts = () => {
                                 <LogOut className="mr-2 h-4 w-4" /> Отвязать устройство
                               </DropdownMenuItem>
                             )}
+                            {p.phone && (
+                              <DropdownMenuItem onSelect={() => setSwitchId(p.id)}>
+                                <ArrowLeftRight className="mr-2 h-4 w-4" />
+                                {p.engine === "baileys" ? "Вернуть на whatsapp-web.js" : "Перевести на Baileys"}
+                              </DropdownMenuItem>
+                            )}
                             <DropdownMenuSeparator />
                             <DropdownMenuItem
                               className="text-destructive focus:text-destructive"
@@ -845,6 +877,31 @@ const Accounts = () => {
               onClick={() => pendingDelete && deleteMutation.mutate(pendingDelete)}
             >
               Удалить
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Engine switch confirmation */}
+      <AlertDialog open={switchTarget !== null} onOpenChange={(open) => !open && setSwitchId(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {switchTo === "baileys" ? "Перевести на Baileys?" : "Вернуть на whatsapp-web.js?"}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {switchTarget?.phone ? `+${switchTarget.phone}` : "Профиль"} будет отвязан, и номер нужно
+              один раз отсканировать заново: сессию нельзя перенести между движками. Счётчики, дневной
+              лимит и рассылки профиля сохранятся. Пока номер не отсканирован, рассылки через него не идут.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Отмена</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={engineMutation.isPending}
+              onClick={() => switchTarget && engineMutation.mutate({ id: switchTarget.id, engine: switchTo })}
+            >
+              Перевести
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

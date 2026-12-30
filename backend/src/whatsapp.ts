@@ -2,6 +2,7 @@ import { prisma } from "./db.js";
 import { baileysManager, PairingError } from "./engines/baileysManager.js";
 import { whatsappEvents, type EngineHost } from "./engines/shared.js";
 import type { WaClient } from "./engines/types.js";
+import type { Engine } from "./lib/engines.js";
 import { wwebjsManager } from "./engines/wwebjsManager.js";
 
 export { whatsappEvents, PairingError };
@@ -79,6 +80,33 @@ class EngineRouter implements EngineHost {
 
   async logout(id: string): Promise<void> {
     await (await this.managerFor(id)).logout(id);
+  }
+
+  /**
+   * Moves a profile to the other engine, keeping its row (counters, daily
+   * limit, pacing, campaigns). Sessions cannot be converted between libraries,
+   * so the old one is unlinked and wiped and the number needs one new scan.
+   * Returns whether the old device was really unlinked on the phone: that is
+   * only possible while its session is up.
+   */
+  async switchEngine(id: string, engine: Engine): Promise<{ unlinked: boolean }> {
+    const from = await this.managerFor(id);
+    // A session sitting on a QR has a client too, but nothing linked to unlink.
+    const row = await prisma.account.findUnique({ where: { id }, select: { status: true } });
+    const unlinked = row?.status === "CONNECTED" && from.getClient(id) !== undefined;
+    await from.logout(id, true);
+    this.removeSession(id);
+    await prisma.account.update({
+      where: { id },
+      data: { engine, status: "DISCONNECTED", lastError: null }
+    });
+    console.log(`[WhatsApp] ${id} moved to ${engine}${unlinked ? "" : " (old device not unlinked: session was down)"}.`);
+    return { unlinked };
+  }
+
+  /** Sessions held in memory right now, per engine. */
+  liveCounts(): Record<Engine, number> {
+    return { wwebjs: wwebjsManager.liveCount(), baileys: baileysManager.liveCount() };
   }
 
   async cancelConnect(id: string): Promise<number | null> {

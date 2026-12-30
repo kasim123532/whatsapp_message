@@ -122,6 +122,11 @@ export class BaileysManager {
     this.host = host;
   }
 
+  /** Sockets currently held, for the memory line on /settings. */
+  liveCount(): number {
+    return this.sessions.size;
+  }
+
   /** Resumes every linked Baileys profile. Runs after the wwebjs manager's init(). */
   async init() {
     const active = await prisma.account.findMany({ where: { status: "CONNECTED", engine: "baileys" } });
@@ -602,8 +607,12 @@ export class BaileysManager {
     if (emitStatus) this.emitStatus(id, "DISCONNECTED");
   }
 
-  /** Unlinks the device on the phone's side and wipes the local session. */
-  async logout(id: string): Promise<void> {
+  /**
+   * Unlinks the device on the phone's side and wipes the local session.
+   * `keepRow` is for moving the profile to the other engine: the number stays
+   * on the row (it is about to be linked again) and no unlink alert goes out.
+   */
+  async logout(id: string, keepRow = false): Promise<void> {
     console.log(`[Baileys] Logging out ${id}...`);
     this.reset(id);
 
@@ -624,10 +633,10 @@ export class BaileysManager {
 
     await prisma.account.updateMany({
       where: { id },
-      data: { status: "DISCONNECTED", phone: null, lastError: null }
+      data: { status: "DISCONNECTED", lastError: null, ...(keepRow ? {} : { phone: null }) }
     });
     this.emitStatus(id, "DISCONNECTED");
-    if (account?.phone) {
+    if (account?.phone && !keepRow) {
       whatsappEvents.emit("unlinked", {
         id,
         phone: account.phone,

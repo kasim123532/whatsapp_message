@@ -3,7 +3,7 @@ import type { Account } from "@prisma/client";
 import { prisma } from "../db.js";
 import { wsManager, whatsappEvents, PairingError } from "../whatsapp.js";
 import { parseProxy } from "../lib/proxy.js";
-import { getNewSessionEngine } from "../lib/engines.js";
+import { ENGINE_AVAILABLE, getNewSessionEngine, isEngine } from "../lib/engines.js";
 
 const router = Router();
 
@@ -484,6 +484,36 @@ router.post(
     }
     await wsManager.logout(id);
     res.json({ message: "Logged out successfully", status: "DISCONNECTED" });
+  })
+);
+
+// POST move the profile to the other engine. The row stays, with its counters,
+// limit and campaigns; the stored session does not survive, so the number has
+// to be scanned once more (docs/BAILEYS_PLAN.md, Phase 6).
+router.post(
+  "/:id/engine",
+  handle(async (req, res) => {
+    const { id } = req.params;
+    const engine = req.body?.engine;
+    if (!isEngine(engine)) {
+      return res.status(400).json({ error: "Неизвестный движок" });
+    }
+    if (!ENGINE_AVAILABLE[engine]) {
+      return res.status(400).json({ error: "Этот движок не подключён в текущей сборке" });
+    }
+    const account = await prisma.account.findUnique({ where: { id } });
+    if (!account) {
+      return res.status(404).json({ error: "Account not found" });
+    }
+    if (account.engine === engine) {
+      return res.status(400).json({ error: "Профиль уже работает на этом движке" });
+    }
+    if (!account.phone) {
+      return res.status(400).json({ error: "К профилю ещё не привязан номер — удалите его и создайте новый" });
+    }
+    const { unlinked } = await wsManager.switchEngine(id, engine);
+    const updated = await prisma.account.findUniqueOrThrow({ where: { id } });
+    res.json({ ...withLiveState(updated), unlinked });
   })
 );
 
