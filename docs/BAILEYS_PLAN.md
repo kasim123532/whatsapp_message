@@ -4,6 +4,8 @@ Status (2026-12-30):
 - **Live now:** Phases 0-4 are deployed (backend and frontend rebuilt 2026-12-28 17:22 CET from commit `939a4d5`) and committed. "Новые сессии на Baileys" was switched on in `/settings` on 2026-12-28. No Baileys profile exists yet: the three remaining profiles are all `wwebjs`, and all three were stopped from the dashboard on 2026-12-30. Since the deploy the wwebjs side ran normally after the refactor (5 profiles resumed, a campaign sent for two days, one unlink was detected and reported), which is the Phase 2 acceptance run in practice.
 - **Phase 5 (code part) and Phase 6 action written and deployed 2026-12-30.** See "Phases 5 and 6 as built". Next: move the first profile (the pilot).
 
+- **All three profiles switched to Baileys 2026-12-30 evening** (owner's decision: finish the move the same day, so the one-week pilot of Phase 5 is skipped). They were stopped at the time, so the old devices were not unlinked on the phones and must be removed there by hand. Each number still needs its one scan. The old Chromium sessions are kept in the data volume, `/app/data/wwebjs-backup-20261230/` (1.5 GB): to undo for one profile, stop it, copy its `session-<id>` folder back into `sessions/`, and set `engine = wwebjs`; this only works while the old device is still listed on the phone. Delete the backup once Baileys has run well for a few days.
+
 Older entries below are kept as written at the time; where they say "not deployed" or "not committed", the line above replaces them.
 
 Status (2026-12-28):
